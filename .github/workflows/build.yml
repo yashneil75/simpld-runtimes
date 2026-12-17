@@ -1,0 +1,342 @@
+name: Build patched llama.cpp
+
+# Publishes the llama-server builds Simpld downloads (scripts/bundle-runtime.mjs).
+# Each asset is upstream llama.cpp at LLAMA_TAG plus the patches in patch/, and is
+# named like ggml-org's own releases, under the same release tag (b13084), so
+# Simpld only changes the repository it fetches from.
+#
+# patch/loyal-6gb.patch (from https://huggingface.co/LoyalAI/loyal-6gb) adds the
+# "explicit-post" Hadamard sign mode and the TQ1_0 (ternary) CUDA kernels that
+# Loyal 6GB's GGUF needs; upstream still rejects that sign mode.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "patch/**"
+
+permissions:
+  contents: write
+
+env:
+  LLAMA_TAG: b13084
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF"
+
+jobs:
+  windows-cuda:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13084
+          path: llama
+          fetch-depth: 1
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          for p in patch/*.patch; do git -C llama apply "$GITHUB_WORKSPACE/$p"; done
+
+      # Same CUDA 12.4 components upstream's release job installs, from NVIDIA's redist archives.
+      - name: Install CUDA 12.4
+        shell: pwsh
+        run: |
+          $dst = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4"
+          mkdir -p $dst
+          choco install unzip -y
+          $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $files = @(
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.4.127-archive.zip",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.4.131-archive.zip",
+            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.4.127-archive.zip",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.4.5.8-archive.zip",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.4.127-archive.zip",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.4.127-archive.zip",
+            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.4.127-archive.zip",
+            "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.4.127-archive.zip",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.4.127-archive.zip",
+            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.4.127-archive.zip"
+          )
+          foreach ($f in $files) { curl.exe -sSLO "$base/$f" }
+          Get-ChildItem *.zip | ForEach-Object { Expand-Archive $_.FullName -DestinationPath $dst -Force }
+          # Each archive holds a top-level folder named after the archive; flatten it into $dst.
+          Get-ChildItem $dst -Directory | ForEach-Object { Copy-Item "$($_.FullName)\*" $dst -Recurse -Force; Remove-Item $_.FullName -Recurse -Force }
+          Add-Content $env:GITHUB_ENV "CUDA_PATH=$dst"
+          Add-Content $env:GITHUB_PATH "$dst\bin"
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Configure
+        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON $env:CMAKE_ARGS
+
+      - name: Build
+        run: cmake --build build --config Release --target llama-server -j
+
+      - name: Pack server
+        shell: pwsh
+        run: |
+          Copy-Item llama\LICENSE build\bin\Release\LICENSE
+          7z a -snl llama-b13084-bin-win-cuda-12.4-x64.zip .\build\bin\Release\*
+
+      - name: Pack CUDA runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force cudart | Out-Null
+          robocopy "$env:CUDA_PATH\bin" cudart cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "$env:CUDA_PATH\bin\x64" cudart cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          7z a -snl cudart-llama-b13084-bin-win-cuda-12.4-x64.zip .\cudart\*
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cuda
+          path: |
+            llama-b13084-bin-win-cuda-12.4-x64.zip
+            cudart-llama-b13084-bin-win-cuda-12.4-x64.zip
+          if-no-files-found: error
+
+  windows-vulkan:
+    runs-on: windows-2025
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13084
+          path: llama
+          fetch-depth: 1
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          for p in patch/*.patch; do git -C llama apply "$GITHUB_WORKSPACE/$p"; done
+
+      - name: Install Vulkan SDK
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Configure
+        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON $env:CMAKE_ARGS
+
+      - name: Build
+        run: cmake --build build --config Release --target llama-server -j
+
+      - name: Pack and upload
+        shell: pwsh
+        run: |
+          Copy-Item llama\LICENSE build\bin\Release\LICENSE
+          7z a -snl llama-b13084-bin-win-vulkan-x64.zip .\build\bin\Release\*
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-vulkan
+          path: llama-b13084-bin-win-vulkan-x64.zip
+          if-no-files-found: error
+
+  macos-metal:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13084
+          path: llama
+          fetch-depth: 1
+
+      - name: Apply patches
+        run: |
+          for p in patch/*.patch; do git -C llama apply "$PWD/$p"; done
+
+      - name: Configure
+        run: |
+          cmake -S llama -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            $CMAKE_ARGS
+
+      - name: Build
+        run: cmake --build build --target llama-server -j "$(sysctl -n hw.logicalcpu)"
+
+      - name: Pack and upload
+        run: |
+          cp llama/LICENSE build/bin/LICENSE
+          tar -czvf llama-b13084-bin-macos-arm64.tar.gz -C build/bin .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-metal
+          path: llama-b13084-bin-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  linux-vulkan:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13084
+          path: llama
+          fetch-depth: 1
+
+      - name: Apply patches
+        run: |
+          for p in patch/*.patch; do git -C llama apply "$PWD/$p"; done
+
+      - name: Install dependencies
+        run: |
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential vulkan-sdk
+
+      - name: Configure
+        run: |
+          cmake -S llama -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=ON \
+            $CMAKE_ARGS
+
+      - name: Build
+        run: cmake --build build --target llama-server -j "$(nproc)"
+
+      - name: Pack and upload
+        run: |
+          cp llama/LICENSE build/bin/LICENSE
+          tar -czvf llama-b13084-bin-ubuntu-vulkan-x64.tar.gz -C build/bin .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-vulkan
+          path: llama-b13084-bin-ubuntu-vulkan-x64.tar.gz
+          if-no-files-found: error
+
+  linux-cuda:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13084
+          path: llama
+          fetch-depth: 1
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Apply patches
+        run: |
+          for p in patch/*.patch; do git -C llama apply "$GITHUB_WORKSPACE/$p"; done
+
+      - name: Install dependencies
+        run: apt-get install -y --no-install-recommends build-essential cmake
+
+      - name: Configure
+        run: |
+          cmake -S llama -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            $CMAKE_ARGS
+
+      - name: Build
+        run: cmake --build build --target llama-server -j "$(nproc)"
+
+      - name: Pack server
+        run: |
+          cp llama/LICENSE build/bin/LICENSE
+          tar -czvf llama-b13084-bin-ubuntu-cuda-12.8-x64.tar.gz -C build/bin .
+
+      - name: Pack CUDA runtime
+        run: |
+          mkdir -p cudart
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 cudart/
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 cudart/
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 cudart/
+          tar -czvf cudart-llama-b13084-bin-ubuntu-cuda-12.8-x64.tar.gz -C cudart .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-cuda
+          path: |
+            llama-b13084-bin-ubuntu-cuda-12.8-x64.tar.gz
+            cudart-llama-b13084-bin-ubuntu-cuda-12.8-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [windows-cuda, windows-vulkan, macos-metal, linux-vulkan, linux-cuda]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: b13084
+          name: llama.cpp b13084 + Simpld patches
+          body: |
+            llama.cpp `b13084` with `patch/loyal-6gb.patch` applied for every target.
+            Asset names and release tag match ggml-org/llama.cpp, so Simpld's
+            `scripts/bundle-runtime.mjs` downloads them unchanged.
+          files: dist/*
+          fail_on_unmatched_files: true
