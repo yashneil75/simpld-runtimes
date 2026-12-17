@@ -75,7 +75,7 @@ jobs:
         run: choco install ninja -y
 
       - name: Configure
-        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON $env:CMAKE_ARGS
+        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON @($env:CMAKE_ARGS -split '\s+')
 
       - name: Build
         run: cmake --build build --config Release --target llama-server -j
@@ -136,7 +136,7 @@ jobs:
         run: choco install ninja -y
 
       - name: Configure
-        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON $env:CMAKE_ARGS
+        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON @($env:CMAKE_ARGS -split '\s+')
 
       - name: Build
         run: cmake --build build --config Release --target llama-server -j
