@@ -75,10 +75,16 @@ jobs:
         run: choco install ninja -y
 
       - name: Configure
-        run: cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON @($env:CMAKE_ARGS -split '\s+')
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S llama -B build -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON %CMAKE_ARGS%
 
       - name: Build
-        run: cmake --build build --config Release --target llama-server -j
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build --config Release --target llama-server -j %NUMBER_OF_PROCESSORS%
 
       - name: Pack server
         shell: pwsh
