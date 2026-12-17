@@ -1,0 +1,95 @@
+name: Build inferSSD engine
+
+# Publishes Simpld's Linux build of the inferSSD engine (inferssd-server and its
+# libraries), which scripts/bundle-runtime.mjs fetches into runtime/inferssd.
+# Windows and macOS use wici-ai/inferssd's own release assets; upstream ships no
+# Linux package, so this builds the linux-vulkan engine at the pinned tag.
+# Simpld bundles the Vulkan engine on every target, including the cuda ones.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/inferssd.yml"
+
+permissions:
+  contents: write
+
+env:
+  INFERSSD_TAG: "261215.665"
+
+jobs:
+  linux-vulkan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout inferSSD
+        uses: actions/checkout@v4
+        with:
+          repository: wici-ai/inferssd
+          ref: ${{ env.INFERSSD_TAG }}
+          path: inferssd
+          fetch-depth: 1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build libvulkan-dev
+
+      - name: Configure
+        run: |
+          cmake -S inferssd -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_CUDA=OFF \
+            -DGGML_METAL=OFF \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_SSD_STORE=ON
+
+      - name: Build
+        run: cmake --build build --target inferssd-server -j "$(nproc)"
+
+      - name: Pack and upload
+        run: |
+          staging="inferssd-$INFERSSD_TAG-linux-vulkan-x64"
+          mkdir -p "$staging/bin" "$staging/licenses"
+          cp -P build/bin/inferssd-server "$staging/bin/"
+          cp -P build/bin/*.so* "$staging/bin/"
+          cp inferssd/LICENSE inferssd/NOTICE "$staging/licenses/"
+          cp inferssd/engine/LICENSE "$staging/licenses/LICENSE-llama.cpp"
+          cp inferssd/engine/licenses/* "$staging/licenses/"
+          tar -czvf "inferssd-$INFERSSD_TAG-linux-vulkan-x64.tar.gz" -C "$staging" .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-vulkan
+          path: inferssd-${{ env.INFERSSD_TAG }}-linux-vulkan-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [linux-vulkan]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: inferssd-${{ env.INFERSSD_TAG }}
+          name: inferSSD ${{ env.INFERSSD_TAG }} engine
+          body: |
+            inferSSD `${{ env.INFERSSD_TAG }}` engine (https://github.com/wici-ai/inferssd) for Linux x64 (Vulkan).
+            Windows and macOS builds come from wici-ai/inferssd's own release.
+          files: dist/*
+          fail_on_unmatched_files: true
