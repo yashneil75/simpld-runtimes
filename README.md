@@ -23,6 +23,11 @@ keeps upstream's name:
 - `patch/loyal-6gb.patch` — upstream's patch from the Loyal 6GB repository, verbatim.
 - `.github/workflows/build.yml` — checks out `ggml-org/llama.cpp` at `b13084`, applies every
   patch in `patch/`, builds `llama-server`, and publishes the archives to the `b13084` release.
+- `.github/workflows/inferssd.yml` — builds the Linux x64 (Vulkan) engine at
+  `wici-ai/inferssd` tag `261215.665` and publishes it to the `inferssd-261215.665` release.
+  Simpld also bundles that engine (for Simpld Large); Windows and macOS engines come from
+  `wici-ai/inferssd`'s own release.
 
 To move to a newer llama.cpp: change `LLAMA_TAG` / `ref:` / the asset names in the workflow, and
-the `release` constant in Simpld's `scripts/bundle-runtime.mjs`.
+the `release` constant in Simpld's `scripts/bundle-runtime.mjs`. To move to a newer inferSSD:
+change `INFERSSD_TAG` in the inferssd workflow, and `inferssdRelease` in `bundle-runtime.mjs`.
