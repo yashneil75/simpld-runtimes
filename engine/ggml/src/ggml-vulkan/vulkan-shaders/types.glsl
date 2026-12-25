@@ -1751,14 +1751,19 @@ const int8_t kvalues_iq4nl_const[16] = {
     int8_t(1), int8_t(13), int8_t(25), int8_t(38), int8_t(53), int8_t(69), int8_t(89), int8_t(113)
 };
 
-shared FLOAT_TYPE kvalues_iq4nl[16];
+// the integer matmul shaders keep the values as bytes to pack
+#ifndef KVALUES_IQ4NL_TYPE
+#define KVALUES_IQ4NL_TYPE FLOAT_TYPE
+#define KVALUES_IQ4NL_LOAD(x) FLOAT_TYPE(x)
+#endif
+shared KVALUES_IQ4NL_TYPE kvalues_iq4nl[16];
 
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
     for (uint i = gl_LocalInvocationIndex.x; i < kvalues_iq4nl.length(); i += wgsize.x) {
-        kvalues_iq4nl[i] = FLOAT_TYPE(kvalues_iq4nl_const[i]);
+        kvalues_iq4nl[i] = KVALUES_IQ4NL_LOAD(kvalues_iq4nl_const[i]);
     }
     barrier();
 }

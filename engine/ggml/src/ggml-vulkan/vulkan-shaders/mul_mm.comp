@@ -68,7 +68,7 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
-layout (binding = 4) readonly buffer Counts {int data_expert_count[];};
+layout (binding = 4) readonly buffer Counts {int data_expert_rows[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -87,7 +87,7 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
     uint nei0;
     uint nei1;
-    uint nbi1;
+    uint n_experts;
     uint ne11;
 #else
     uint base_work_group_z;
@@ -140,15 +140,20 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #include "mul_mm_funcs.glsl"
 
 void main() {
-    const uint ic = gl_WorkGroupID.y;
-
 #ifdef MUL_MAT_ID
-    const uint expert_idx = gl_WorkGroupID.z;
-    if (ic * BN >= data_expert_count[expert_idx]) {
+    const uint tile = data_expert_rows[2 * p.n_experts + p.nei0 * p.nei1 + gl_WorkGroupID.y];
+    if (tile == 0xFFFFFFFF) {
         return;
     }
+    const uint expert_idx = tile & 0xFFFF;
+    const uint ic = tile >> 16;
+#else
+    const uint ic = gl_WorkGroupID.y;
 #endif
-#ifdef NEEDS_INIT_IQ_SHMEM
+
+#if defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+    init_iq2_grid_packed(gl_WorkGroupSize);
+#elif defined(NEEDS_INIT_IQ_SHMEM)
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 
@@ -204,30 +209,7 @@ void main() {
     const uint loadstride_b = gl_WorkGroupSize.x * LOAD_VEC_B * LOAD_VEC_BATCH_B / BK;
 
 #ifdef MUL_MAT_ID
-#ifdef MUL_MAT_ID_USE_SUBGROUPS
-    if (bitCount(p.nei0) == 1) {
-        load_row_ids(expert_idx, true, ic);
-    } else {
-        load_row_ids(expert_idx, false, ic);
-    }
-#else
-    _ne1 = 0;
-    for (uint ii1 = 0; ii1 < p.nei1 && _ne1 < (ic + 1) * BN; ii1++) {
-        for (uint ii0 = 0; ii0 < p.nei0 && _ne1 < (ic + 1) * BN; ii0++) {
-            if (data_ids[ii1*p.nbi1 + ii0] == expert_idx) {
-                if (_ne1 >= ic * BN) {
-                    row_ids[_ne1 - ic * BN] = u16vec2(ii0, ii1);
-                }
-                _ne1++;
-            }
-        }
-    }
-
-    barrier();
-#endif
-
-    // Workgroup has no work
-    if (ic * BN >= _ne1) return;
+    load_row_ids(expert_idx, ic);
 #endif
 
 #ifdef MUL_MAT_ID

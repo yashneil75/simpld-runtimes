@@ -4,6 +4,18 @@
 
 #include "types.glsl"
 
+// Groups the rows of a MUL_MAT_ID by expert, one workgroup per expert. Output:
+//   [n_experts] rows routed to the expert
+//   [n_experts] where its list starts in the rows below
+//   [n_ids]     rows, grouped by expert: index in the id row | id row << 16
+//   [n_tiles]   blocks of up to BN rows to multiply: expert | block << 16, or ~0
+// The matmul workgroups then read their rows directly instead of each scanning all ids,
+// and only blocks that have rows get a workgroup.
+//
+// The blocks of expert e start at tile e + floor(ids before e / BN). No two experts
+// overlap, as floor(a / BN) + ceil(c / BN) <= 1 + floor((a + c) / BN), and n_tiles =
+// n_experts + floor(n_ids / BN) holds them all.
+
 layout (push_constant) uniform parameter
 {
     uint32_t ne00;
@@ -11,6 +23,7 @@ layout (push_constant) uniform parameter
     uint32_t nb00;
     uint32_t nb01;
     uint32_t a_offset;
+    uint32_t bn;
 } p;
 
 #define BLOCK_SIZE 256
@@ -20,32 +33,57 @@ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer A {uint data_a[];};
 layout (binding = 1) writeonly buffer D {uint data_d[];};
 
-shared uint vals[BLOCK_SIZE];
+// x: ids of this expert, y: ids of the experts before it
+shared uvec2 sums[2][BLOCK_SIZE];
 
 void main() {
     const uint expert_id = gl_WorkGroupID.x;
+    const uint n_experts = gl_NumWorkGroups.x;
     const uint num_elements = p.ne00 * p.ne01;
     const uint tid = gl_LocalInvocationID.x;
 
-    uint count = 0;
+    uvec2 count = uvec2(0);
     for (uint idx = tid; idx < num_elements; idx += BLOCK_SIZE) {
         const uint i01 = idx / p.ne00;
         const uint i00 = idx % p.ne00;
         const uint a = data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00];
 
-        count += uint(a == expert_id);
+        count += uvec2(a == expert_id, a < expert_id);
     }
 
-    vals[tid] = count;
+    // inclusive prefix sum over the invocations
+    sums[0][tid] = count;
     barrier();
-    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            vals[tid] += vals[tid + s];
-        }
+    uint src = 0;
+    [[unroll]] for (uint s = 1; s < BLOCK_SIZE; s <<= 1) {
+        sums[src ^ 1][tid] = sums[src][tid] + (tid >= s ? sums[src][tid - s] : uvec2(0));
+        src ^= 1;
         barrier();
     }
 
+    const uvec2 total = sums[src][BLOCK_SIZE - 1];
     if (tid == 0) {
-        data_d[expert_id] = vals[0];
+        data_d[expert_id] = total.x;
+        data_d[n_experts + expert_id] = total.y;
+    }
+
+    const uint tiles = 2 * n_experts + num_elements;
+    const uint first_tile = expert_id + total.y / p.bn;
+    const uint end_tile = expert_id + 1 + (expert_id + 1 == n_experts ? num_elements : total.x + total.y) / p.bn;
+    for (uint tile = first_tile + tid; tile < end_tile; tile += BLOCK_SIZE) {
+        const uint ic = tile - first_tile;
+        data_d[tiles + tile] = ic * p.bn < total.x ? (expert_id | (ic << 16)) : 0xFFFFFFFF;
+    }
+
+    if (count.x == 0) {
+        return;
+    }
+    uint pos = 2 * n_experts + total.y + sums[src][tid].x - count.x;
+    for (uint idx = tid; idx < num_elements; idx += BLOCK_SIZE) {
+        const uint i01 = idx / p.ne00;
+        const uint i00 = idx % p.ne00;
+        if (data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00] == expert_id) {
+            data_d[pos++] = i00 | (i01 << 16);
+        }
     }
 }

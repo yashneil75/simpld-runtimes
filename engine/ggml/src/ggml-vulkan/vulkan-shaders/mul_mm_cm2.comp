@@ -50,7 +50,7 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
     uint nei0;
     uint nei1;
-    uint nbi1;
+    uint n_experts;
     uint ne11;
 #else
     uint base_work_group_z;
@@ -97,7 +97,7 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
-layout (binding = 4) readonly buffer Counts {int data_expert_count[];};
+layout (binding = 4) readonly buffer Counts {int data_expert_rows[];};
 
 shared u16vec4 row_ids[BN];
 
@@ -107,7 +107,6 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufB {
 
 uint _ne1;
 layout (constant_id = 5) const uint subgroup_size = 32;
-shared uvec4 ballots_sh[BLOCK_SIZE / subgroup_size];
 
 B_TYPE decodeFuncB(const in decodeBufB bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
@@ -132,67 +131,17 @@ D_TYPE perElemOpD(const in uint32_t r, const in uint32_t c, const in D_TYPE elem
     return elem;
 }
 
-void load_row_ids(uint expert_idx, bool nei0_is_pow2, uint ic) {
-    _ne1 = 0;
-    uint num_elements = p.nei1 * p.nei0;
-    uint nei0shift = findLSB(p.nei0);
-
-    uint ids[16];
-    uint iter = 0;
-
-    uint expert_count = data_expert_count[expert_idx];
-
-    for (uint j = 0; j < num_elements; j += BLOCK_SIZE) {
-        // prefetch up to 16 elements
-        if (iter == 0) {
-            [[unroll]] for (uint k = 0; k < 16; ++k) {
-                uint i = j + gl_LocalInvocationIndex + k*BLOCK_SIZE;
-                bool in_range = i < num_elements;
-                uint ii1;
-                if (nei0_is_pow2) {
-                    ii1 = i >> nei0shift;
-                } else {
-                    ii1 = i / p.nei0;
-                }
-                uint ii0 = i - ii1 * p.nei0;
-                ids[k] = in_range ? data_ids[ii1*p.nbi1 + ii0] : 0;
-            }
-        }
-        uint i = j + gl_LocalInvocationIndex;
-        bool in_range = i < num_elements;
-        uint ii1;
-        if (nei0_is_pow2) {
-            ii1 = i >> nei0shift;
-        } else {
-            ii1 = i / p.nei0;
-        }
-        uint ii0 = i - ii1 * p.nei0;
-        uint id = ids[iter++];
-        uvec4 ballot = subgroupBallot(in_range && id == expert_idx);
-
-        if (gl_SubgroupInvocationID == 0) {
-            ballots_sh[gl_SubgroupID] = ballot;
-        }
-        barrier();
-
-        uint subgroup_base = 0;
-        uint total = 0;
-        for (uint k = 0; k < gl_NumSubgroups; ++k) {
-            if (k == gl_SubgroupID) {
-                subgroup_base = total;
-            }
-            total += subgroupBallotBitCount(ballots_sh[k]);
-        }
-        barrier();
-
-        uint idx = subgroup_base + subgroupBallotExclusiveBitCount(ballot);
-        if (in_range && id == expert_idx && _ne1 + idx >= ic * BN && _ne1 + idx < (ic + 1) * BN) {
-            row_ids[_ne1 + idx - ic * BN] = u16vec4(fastmod(ii0, p.ne11), ii1, ii0, 0);
-        }
-        _ne1 += total;
-        iter &= 15;
-        if (_ne1 >= (ic + 1) * BN || _ne1 == expert_count) {
-            break;
+// The rows of the expert's ic-th block of BN, from the lists count_experts.comp wrote.
+void load_row_ids(uint expert_idx, uint ic) {
+    _ne1 = data_expert_rows[expert_idx];
+    const uint first = 2 * p.n_experts + data_expert_rows[p.n_experts + expert_idx] + ic * BN;
+    const uint count = min(_ne1 - ic * BN, BN);
+    [[unroll]] for (uint i = 0; i < BN; i += BLOCK_SIZE) {
+        const uint idx = i + gl_LocalInvocationIndex;
+        if (idx < count) {
+            const uint row = data_expert_rows[first + idx];
+            const uint ii0 = row & 0xFFFF;
+            row_ids[idx] = u16vec4(fastmod(ii0, p.ne11), row >> 16, ii0, 0);
         }
     }
     barrier();
@@ -201,13 +150,18 @@ void load_row_ids(uint expert_idx, bool nei0_is_pow2, uint ic) {
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
-    const uint ic = gl_WorkGroupID.y;
-
 #ifdef MUL_MAT_ID
-    const uint expert_idx = gl_WorkGroupID.z;
-    if (ic * BN >= data_expert_count[expert_idx]) {
+    const uint tile = data_expert_rows[2 * p.n_experts + p.nei0 * p.nei1 + gl_WorkGroupID.y];
+    if (tile == 0xFFFFFFFF) {
         return;
     }
+    const uint expert_idx = tile & 0xFFFF;
+    const uint ic = tile >> 16;
+#else
+    const uint ic = gl_WorkGroupID.y;
+#endif
+
+#ifdef MUL_MAT_ID
     // initialize to row 0 so we don't need to bounds check
     if (tid < BN) {
         row_ids[tid] = u16vec4(0);
@@ -238,14 +192,7 @@ void main() {
     const uint ik = gl_WorkGroupID.x / blocks_m;
 
 #ifdef MUL_MAT_ID
-    if (bitCount(p.nei0) == 1) {
-        load_row_ids(expert_idx, true, ic);
-    } else {
-        load_row_ids(expert_idx, false, ic);
-    }
-
-    // Workgroup has no work
-    if (ic * BN >= _ne1) return;
+    load_row_ids(expert_idx, ic);
 #endif
 
 #ifdef MUL_MAT_ID

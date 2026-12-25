@@ -38,6 +38,21 @@ struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPE dm;
 };
+#elif defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS)
+#define QUANT_R_MMQ 2
+// The lattice points are expanded to signed bytes when they are loaded. The scales
+// are a small float16 times an integer, float32 keeps them exact.
+#if defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+#define IQ_TWO_SCALES
+#endif
+struct block_a_cache {
+    int32_t qs[8];
+#ifdef IQ_TWO_SCALES
+    vec2 d_scales; // one per 16 values
+#else
+    float d_scale;
+#endif
+};
 #elif defined(DATA_A_MXFP4)
 #define QUANT_R_MMQ 2
 struct block_a_cache {

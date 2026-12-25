@@ -35,17 +35,28 @@ Tokens per second against the InferSSD revision this fork starts from (`27a3cceb
 |---|---|---:|---:|---:|
 | Qwen4-35B-A3B, 2.6 bits per weight | decode, speculative | 13.7 | 17.1 | +25% |
 | | decode, 4,191-token prompt, not speculative | 10.9 | 13.5 | +24% |
-| | prefill | 62.7 | 62.8 | same |
 | NemoChonk-Nano-95B-A7B, IQ3_XXS | decode | 5.4 | 5.7 | +5% |
-| | prefill | 31.5 | 36.3 | +15% |
 
-Unless noted, each is the mean of four runs on a prompt of about 550 tokens, the two builds alternating; the long-prompt row is one run each. Runs vary by 5 to 10%, so read the NemoChonk decode figure as a small gain at most: on its 4,155-token prompt, prefill went from 43.0 to 47.9 and decode did not change (4.5 and 4.3). A laptop's speed also drifts with its temperature.
+Unless noted, each is the mean of four runs on a prompt of about 550 tokens, the two builds alternating; the long-prompt row is one run each. Runs vary by 5 to 10%, so read the NemoChonk decode figure as a small gain at most: on its 4,155-token prompt decode did not change (4.5 and 4.3). A laptop's speed also drifts with its temperature.
 
-On both long prompts the two builds generated the same tokens. The new shaders add in a different order, so probabilities can differ in their last digits, as they do between GPUs.
+Reading the prompt was reworked after those runs. This is the first release of this fork (261225.849), whose Qwen4 prefill matched InferSSD's and whose NemoChonk prefill was about 15% ahead of it, against the current code:
+
+| Prefill | Prompt tokens | 261225.849 | Now | |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 556 | 75 | 190 | 2.5x |
+| | 4,191 | 93 | 182 | 2.0x |
+| NemoChonk-Nano-95B-A7B | 537 | 45 | 63 | 1.4x |
+| | 4,155 | 58 | 92 | 1.6x |
+
+The 4,000-token rows are one run each. The first prompt after installing a new version is slower while the driver compiles the shaders. Decode did not change.
+
+Prompt layers now multiply 8-bit activations, as InferSSD already did for formats like `Q4_K`, so generated text can differ from the earlier release. On 24 passages, next-token probabilities moved about as much as they do between two floating-point builds (mean KL divergence 0.028 and 0.025).
 
 The changes are not tied to one machine or model:
 
 - **Vulkan, any GPU:** new matrix-vector shaders for the `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S` and `IQ4_XS` formats. They read each input block once for all the rows of a step, and take several input columns together, which speculative decoding uses.
+- **Vulkan, GPUs with integer dot product and no matrix cores in use:** prompt batches in the `IQ2`, `IQ3` and `IQ4` formats are multiplied as packed bytes instead of being expanded to floats first.
+- **Vulkan, any GPU:** in mixture-of-experts layers, one pass sorts the tokens by expert, so each workgroup starts on its own rows instead of searching the whole batch for them.
 - **CPU, any backend:** when a prompt sends several tokens to one expert, up to four are computed per pass over its weights. The results are bit for bit those of the one-row code.
 
 CUDA and Metal have their own GPU kernels, which are InferSSD's and unchanged here; they gain only the CPU part. Those packages are compiled and start-tested by the build, but have not been benchmarked on that hardware.
