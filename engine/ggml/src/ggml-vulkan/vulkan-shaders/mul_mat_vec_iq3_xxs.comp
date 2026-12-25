@@ -2,6 +2,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
 #include "mul_mat_vec_base.glsl"
+#include "iq_sign.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -11,39 +12,34 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     const uint y_idx = i * QUANT_K + 16 * itid;
     const uint ib32 = itid / 2; // 0..7
 
-    uint ibi = a_offset + first_row * num_blocks_per_row + i;
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint signscale = pack32(u16vec2(
-            data_a_packed16[ibi].qs[QUANT_K / 8 + 2 * ib32],
-            data_a_packed16[ibi].qs[QUANT_K / 8 + 2 * ib32 + 1]));
-        const float db = d * 0.5 * (0.5 + (signscale >> 28));
-        [[unroll]] for (uint l = 0; l < 2; ++l) {
-            const uint qs0 = data_a[ibi].qs[8 * ib32 + 4 * (itid & 1) + 2 * l];
-            const uint qs1 = data_a[ibi].qs[8 * ib32 + 4 * (itid & 1) + 2 * l + 1];
-            const uint sign = bitfieldExtract(signscale, 7 * int(2 * (itid & 1) + l), 7);
-            const uint sign7 = bitCount(sign);
-            const vec4 grid0 = vec4(unpack8(iq3xxs_grid[qs0]));
-            const vec4 grid1 = vec4(unpack8(iq3xxs_grid[qs1]));
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        // read the input once and reuse it for every row
+        vec4 b0[NUM_COLS];
+        vec4 b1[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b_idx = (j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l;
+            b0[j] = vec4(data_b_v4[b_idx    ]);
+            b1[j] = vec4(data_b_v4[b_idx + 1]);
+        }
+
+        uint ibi = a_offset + first_row * num_blocks_per_row + i;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint signscale = pack32(u16vec2(
+                data_a_packed16[ibi].qs[QUANT_K / 8 + 2 * ib32],
+                data_a_packed16[ibi].qs[QUANT_K / 8 + 2 * ib32 + 1]));
+            const float db = float(data_a[ibi].d) * (0.25 + 0.5 * float(signscale >> 28));
+            const uint qs = uint(data_a_packed16[ibi].qs[2 * itid + l]);
+            const uint sign7 = bitfieldExtract(signscale, 7 * int(2 * (itid & 1) + l), 7);
+            // bit 7 is not stored: the number of negated values is always even
+            const uint sign = sign7 | ((bitCount(sign7) & 1) << 7);
+            const vec4 v0 = iq_apply_sign4(iq3xxs_grid[qs & 0xFF], sign);
+            const vec4 v1 = iq_apply_sign4(iq3xxs_grid[qs >> 8], sign >> 4);
 
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
-                const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
-
-                FLOAT_TYPE sum =
-                      fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1) != 0 ? -grid0.x : grid0.x),
-                      fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sign &   2) != 0 ? -grid0.y : grid0.y),
-                      fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sign &   4) != 0 ? -grid0.z : grid0.z),
-                      fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sign &   8) != 0 ? -grid0.w : grid0.w),
-                      fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sign &  16) != 0 ? -grid1.x : grid1.x),
-                      fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sign &  32) != 0 ? -grid1.y : grid1.y),
-                      fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sign &  64) != 0 ? -grid1.z : grid1.z),
-                      fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sign7 &  1) != 0 ? -grid1.w : grid1.w),
-                      FLOAT_TYPE(0.0)))))))));
-                temp[j][n] = fma(db, sum, temp[j][n]);
+                temp[j][n] = fma(FLOAT_TYPE(db), FLOAT_TYPE(dot(b0[j], v0) + dot(b1[j], v1)), temp[j][n]);
             }
+            ibi += num_blocks_per_row;
         }
-        ibi += num_blocks_per_row;
     }
 }
 

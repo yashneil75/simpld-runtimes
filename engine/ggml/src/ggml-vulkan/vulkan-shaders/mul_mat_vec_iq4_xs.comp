@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+// Each byte of qs holds the codes of values i and i + 16. Looking both up at once
+// halves the shared memory traffic compared to one load per value.
+shared vec2 iq4_pairs[256];
+
+void init_iq4_pairs(const uvec3 wgsize) {
+    [[unroll]] for (uint i = 0; i < 256; i += wgsize.x) {
+        const uint idx = i + gl_LocalInvocationIndex.x;
+        if (256 % wgsize.x == 0 || idx < 256) {
+            iq4_pairs[idx] = vec2(kvalues_iq4nl_const[idx & 0xF], kvalues_iq4nl_const[idx >> 4]);
+        }
+    }
+    barrier();
+}
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint ib32 = itid / 2; // 0..7
+    const uint y_idx = i * QUANT_K + 32 * ib32 + 8 * (itid & 1);
+
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        // read the input once and reuse it for every row
+        vec4 b0[NUM_COLS];
+        vec4 b1[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b_idx = (j*p.batch_stride_b + b_offset + y_idx) / 4 + l;
+            b0[j] = vec4(data_b_v4[b_idx    ]);
+            b1[j] = vec4(data_b_v4[b_idx + 4]);
+        }
+
+        uint ibi = a_offset + first_row * num_blocks_per_row + i;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint sl = bitfieldExtract(data_a_packed32[ibi].scales_l, int(4 * ib32), 4);
+            const uint sh = bitfieldExtract(uint(data_a[ibi].scales_h), int(2 * ib32), 2);
+            const float db = float(data_a[ibi].d) * float(int(sl | (sh << 4)) - 32);
+
+            const uint qs = data_a_packed32[ibi].qs[2 * itid + l];
+            const vec2 q0 = iq4_pairs[qs & 0xFF];
+            const vec2 q1 = iq4_pairs[(qs >> 8) & 0xFF];
+            const vec2 q2 = iq4_pairs[(qs >> 16) & 0xFF];
+            const vec2 q3 = iq4_pairs[qs >> 24];
+            const vec4 v0 = vec4(q0.x, q1.x, q2.x, q3.x);
+            const vec4 v1 = vec4(q0.y, q1.y, q2.y, q3.y);
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] = fma(FLOAT_TYPE(db), FLOAT_TYPE(dot(b0[j], v0) + dot(b1[j], v1)), temp[j][n]);
+            }
+            ibi += num_blocks_per_row;
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 16 threads are used to process each block
+    const uint blocks_per_wg = gl_WorkGroupSize.x/16;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid % 16;  // 0...15
+    const uint ix = tid / 16;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    init_iq4_pairs(gl_WorkGroupSize);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

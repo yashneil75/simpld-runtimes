@@ -2,6 +2,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
 #include "mul_mat_vec_base.glsl"
+#include "iq_sign.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -10,42 +11,31 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 32 * ib32;
 
-    uint ibi = a_offset + first_row * num_blocks_per_row + i;
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float d = float(data_a[ibi].d);
-        const uint scale = (data_a[ibi].scales[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
-        const float dscale = d * (1 + 2 * scale);
-        const uint qh = data_a[ibi].qh[ib32];
-        FLOAT_TYPE sum[NUM_COLS];
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        // read the input once and reuse it for every row
+        vec4 b0[NUM_COLS];
+        vec4 b1[NUM_COLS];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            sum[j] = 0.0;
+            const uint b_idx = (j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l;
+            b0[j] = vec4(data_b_v4[b_idx    ]);
+            b1[j] = vec4(data_b_v4[b_idx + 1]);
         }
-        [[unroll]] for (uint l = 0; l < 4; ++l) {
-            const u8vec2 qs = unpack8(uint32_t(data_a_packed16[ibi].qs[4 * ib32 + l])).xy; // vec4 used due to #12147
-            const uint sign = data_a[ibi].signs[4 * ib32 + l];
-            const vec4 grid0 = vec4(unpack8(iq3s_grid[qs.x | ((qh << (8 - 2*l)) & 0x100)]));
-            const vec4 grid1 = vec4(unpack8(iq3s_grid[qs.y | ((qh << (7 - 2*l)) & 0x100)]));
+
+        uint ibi = a_offset + first_row * num_blocks_per_row + i;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint scale = (uint(data_a[ibi].scales[ib32 / 2]) >> (4 * (ib32 & 1))) & 0xF;
+            const float db = float(data_a[ibi].d) * float(1 + 2 * scale);
+            const uint qh = uint(data_a[ibi].qh[ib32]) >> (2*l);
+            const uint qs = uint(data_a_packed16[ibi].qs[4 * ib32 + l]);
+            const uint sign = uint(data_a[ibi].signs[4 * ib32 + l]);
+            const vec4 v0 = iq_apply_sign4(iq3s_grid[(qs & 0xFF) | ((qh & 1) << 8)], sign);
+            const vec4 v1 = iq_apply_sign4(iq3s_grid[(qs >> 8) | ((qh & 2) << 7)], sign >> 4);
 
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
-                const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
-
-                sum[j] =
-                      fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1) != 0 ? -grid0.x : grid0.x),
-                      fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sign &   2) != 0 ? -grid0.y : grid0.y),
-                      fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sign &   4) != 0 ? -grid0.z : grid0.z),
-                      fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sign &   8) != 0 ? -grid0.w : grid0.w),
-                      fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sign &  16) != 0 ? -grid1.x : grid1.x),
-                      fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sign &  32) != 0 ? -grid1.y : grid1.y),
-                      fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sign &  64) != 0 ? -grid1.z : grid1.z),
-                      fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sign & 128) != 0 ? -grid1.w : grid1.w),
-                      sum[j]))))))));
+                temp[j][n] = fma(FLOAT_TYPE(db), FLOAT_TYPE(dot(b0[j], v0) + dot(b1[j], v1)), temp[j][n]);
             }
+            ibi += num_blocks_per_row;
         }
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            temp[j][n] = fma(dscale, sum[j], temp[j][n]);
-        }
-        ibi += num_blocks_per_row;
     }
 }
 
