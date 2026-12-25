@@ -442,7 +442,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
+    // read in place, the states need no copy list and it has no buffer
+    if (s_copy && (s_copy->buffer || !in_place)) {
         GGML_ASSERT(ggml_backend_buffer_is_host_accessible(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
@@ -468,6 +469,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= keep == mctx->get_keep();
+    res &= in_place == (params.ubatch.n_seq_tokens == 1 && mctx->states_in_place(params.ubatch.n_seqs));
 
     return res;
 }
@@ -1163,7 +1165,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // read in place, the states need no copy list and it has no buffer
+    if (inp_rs->s_copy && (inp_rs->s_copy->buffer || !inp_rs->in_place)) {
         GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1222,7 +1225,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // read in place, the states need no copy list and it has no buffer
+    if (inp_rs->s_copy && (inp_rs->s_copy->buffer || !inp_rs->in_place)) {
         GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1301,7 +1305,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // read in place, the states need no copy list and it has no buffer
+    if (inp_rs->s_copy && (inp_rs->s_copy->buffer || !inp_rs->in_place)) {
         GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1406,7 +1411,8 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // read in place, the states need no copy list and it has no buffer
+    if (inp_rs->s_copy && (inp_rs->s_copy->buffer || !inp_rs->in_place)) {
         GGML_ASSERT(ggml_backend_buffer_is_host_accessible(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -4561,6 +4567,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
     inp->keep = mctx_cur->get_keep();
+    // one token at a time only: a draft's rollback moves the state between planes, and each move would rebuild the graph
+    inp->in_place = ubatch.n_seq_tokens == 1 && mctx_cur->states_in_place(ubatch.n_seqs);
 
     return inp;
 }
@@ -4584,6 +4592,21 @@ ggml_tensor * llm_graph_context::build_rs(
     return build_rs(s, inp->s_copy_main, inp->s_copy_extra, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows);
+}
+
+ggml_tensor * llm_graph_context::build_rs_in_place(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+            int32_t   state_size,
+            int32_t   n_seqs) const {
+    if (!inp->in_place) {
+        return build_rs(inp, s, state_size, n_seqs);
+    }
+    const size_t row_size = ggml_row_size(s->type, state_size);
+    return build_rs(inp, s, state_size, n_seqs,
+        [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * /*rows*/) {
+            return ggml_view_2d(ctx, states, state_size, n_seqs, row_size, inp->head * row_size);
+        });
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

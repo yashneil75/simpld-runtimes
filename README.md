@@ -48,7 +48,15 @@ Reading the prompt was reworked after those runs. This is the first release of t
 | NemoChonk-Nano-95B-A7B | 537 | 45 | 63 | 1.4x |
 | | 4,155 | 58 | 92 | 1.6x |
 
-The 4,000-token rows are one run each. The first prompt after installing a new version is slower while the driver compiles the shaders. Decode did not change.
+The 4,000-token rows are one run each. The first prompt after installing a new version is slower while the driver compiles the shaders. That rework did not change decode, which came next, measured against the commit before it (`c38be95d`):
+
+| Decode | c38be95d | Now | |
+|---|---:|---:|---:|
+| Qwen4-35B-A3B | 16.0 | 17.7 | +10% |
+| Qwen4-35B-A3B, speculative | 22.3 | 24.5 | +10% |
+| NemoChonk-Nano-95B-A7B | 6.6 | 7.6 | +14% |
+
+Each is the mean of three runs on the 550-token prompt, the builds alternating. The laptop ran faster that day than for the first table, so compare within a table only. Qwen4's non-speculative output is token for token the same.
 
 Prompt layers now multiply 8-bit activations, as InferSSD already did for formats like `Q4_K`, so generated text can differ from the earlier release. On 24 passages, next-token probabilities moved about as much as they do between two floating-point builds (mean KL divergence 0.028 and 0.025).
 
@@ -57,6 +65,9 @@ The changes are not tied to one machine or model:
 - **Vulkan, any GPU:** new matrix-vector shaders for the `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S` and `IQ4_XS` formats. They read each input block once for all the rows of a step, and take several input columns together, which speculative decoding uses.
 - **Vulkan, GPUs with integer dot product and no matrix cores in use:** prompt batches in the `IQ2`, `IQ3` and `IQ4` formats are multiplied as packed bytes instead of being expanded to floats first.
 - **Vulkan, any GPU:** in mixture-of-experts layers, one pass sorts the tokens by expert, so each workgroup starts on its own rows instead of searching the whole batch for them.
+- **Vulkan, any GPU:** decode matrix-vector shaders for the `IQ`, `Q4_K`, `Q5_K` and `Q8_0` formats read weights in whole words, recurrent state is updated in place, and BF16 copies stay on the GPU instead of splitting the graph.
+- **Vulkan, integrated GPUs:** weights the CPU never reads are kept in memory the GPU reads without snooping the CPU caches.
+- **CPUs with WAITPKG (Intel, Alder Lake and later):** threads waiting for the next piece of work sleep lightly instead of spinning.
 - **CPU, any backend:** when a prompt sends several tokens to one expert, up to four are computed per pass over its weights. The results are bit for bit those of the one-row code.
 
 CUDA and Metal have their own GPU kernels, which are InferSSD's and unchanged here; they gain only the CPU part. Those packages are compiled and start-tested by the build, but have not been benchmarked on that hardware.

@@ -377,6 +377,9 @@ public:
     int32_t rs_z;
     // where the ubatch keeps a requested state (llama_memory_recurrent_context::get_keep), -1 for none
     int64_t keep = -1;
+    // each sequence's state is already in the cell the ubatch writes, so build_rs_in_place reads it there
+    // (llama_memory_recurrent_context::states_in_place)
+    bool in_place = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -1604,6 +1607,14 @@ struct llm_graph_context {
                 int32_t   state_size,
                 int32_t   n_seqs,
             const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows) const;
+
+    // build_rs, without the copy when the states are already where the ubatch writes them (inp->in_place): a view of the
+    // cache. The caller must be done with the result before it stores the new states.
+    ggml_tensor * build_rs_in_place(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+                int32_t   state_size,
+                int32_t   n_seqs) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

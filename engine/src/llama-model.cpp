@@ -13507,7 +13507,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                // some devices have memory the CPU reads slowly and the GPU reads faster: say that these are weights
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto * set_alloc_weights = reg ? (void (*)(bool))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_alloc_weights") : nullptr;
+                if (set_alloc_weights) {
+                    set_alloc_weights(true);
+                }
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (set_alloc_weights) {
+                    set_alloc_weights(false);
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));

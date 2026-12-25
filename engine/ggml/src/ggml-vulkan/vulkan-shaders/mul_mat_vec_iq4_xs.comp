@@ -7,6 +7,20 @@
 // halves the shared memory traffic compared to one load per value.
 shared vec2 iq4_pairs[256];
 
+// 1: compute the values from their codes instead, exactly. Slower for one column, but with several the pairs from
+// shared memory take registers that the columns need.
+layout (constant_id = 3) const uint IQ4_COMPUTE = 0;
+
+// kvalues_iq4nl_const: a polynomial within 0.44 of each value, rounded
+vec4 iq4_values(const uvec4 codes) {
+    const vec4 x = vec4(codes) - 8.0;
+    vec4 v = fma(vec4(1.58604282e-03), x, vec4(8.18398097e-02));
+    v = fma(v, x, vec4(-1.68120539e-02));
+    v = fma(v, x, vec4(1.14398097e+01));
+    v = fma(v, x, vec4(1.43298969e+00));
+    return round(v);
+}
+
 void init_iq4_pairs(const uvec3 wgsize) {
     [[unroll]] for (uint i = 0; i < 256; i += wgsize.x) {
         const uint idx = i + gl_LocalInvocationIndex.x;
@@ -23,37 +37,45 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint ib32 = itid / 2; // 0..7
-    const uint y_idx = i * QUANT_K + 32 * ib32 + 8 * (itid & 1);
+    const uint b_idx = (b_offset + i * QUANT_K + 32 * ib32 + 8 * (itid & 1)) / 4;
 
-    [[unroll]] for (uint l = 0; l < 2; ++l) {
-        // read the input once and reuse it for every row
-        vec4 b0[NUM_COLS];
-        vec4 b1[NUM_COLS];
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            const uint b_idx = (j*p.batch_stride_b + b_offset + y_idx) / 4 + l;
-            b0[j] = vec4(data_b_v4[b_idx    ]);
-            b1[j] = vec4(data_b_v4[b_idx + 4]);
-        }
+    // read the input once and reuse it for every row
+    vec4 b[NUM_COLS][4];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint o = b_idx + j*p.batch_stride_b / 4;
+        b[j][0] = vec4(data_b_v4[o    ]);
+        b[j][1] = vec4(data_b_v4[o + 1]);
+        b[j][2] = vec4(data_b_v4[o + 4]);
+        b[j][3] = vec4(data_b_v4[o + 5]);
+    }
 
-        uint ibi = a_offset + first_row * num_blocks_per_row + i;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint sl = bitfieldExtract(data_a_packed32[ibi].scales_l, int(4 * ib32), 4);
-            const uint sh = bitfieldExtract(uint(data_a[ibi].scales_h), int(2 * ib32), 2);
-            const float db = float(data_a[ibi].d) * float(int(sl | (sh << 4)) - 32);
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        // both words of codes in one read
+        const uvec2 qs = uvec2(data_a_packed32[ibi].qs[2 * itid], data_a_packed32[ibi].qs[2 * itid + 1]);
+        const uint sl = bitfieldExtract(data_a_packed32[ibi].scales_l, int(4 * ib32), 4);
+        const uint sh = bitfieldExtract(uint(data_a[ibi].scales_h), int(2 * ib32), 2);
+        const float db = float(data_a[ibi].d) * float(int(sl | (sh << 4)) - 32);
 
-            const uint qs = data_a_packed32[ibi].qs[2 * itid + l];
-            const vec2 q0 = iq4_pairs[qs & 0xFF];
-            const vec2 q1 = iq4_pairs[(qs >> 8) & 0xFF];
-            const vec2 q2 = iq4_pairs[(qs >> 16) & 0xFF];
-            const vec2 q3 = iq4_pairs[qs >> 24];
-            const vec4 v0 = vec4(q0.x, q1.x, q2.x, q3.x);
-            const vec4 v1 = vec4(q0.y, q1.y, q2.y, q3.y);
-
-            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                temp[j][n] = fma(FLOAT_TYPE(db), FLOAT_TYPE(dot(b0[j], v0) + dot(b1[j], v1)), temp[j][n]);
+        vec4 v[4];
+        [[unroll]] for (uint l = 0; l < 2; ++l) {
+            if (IQ4_COMPUTE != 0) {
+                v[l]     = iq4_values(uvec4(unpack8(qs[l] & 0x0F0F0F0F)));
+                v[l + 2] = iq4_values(uvec4(unpack8((qs[l] >> 4) & 0x0F0F0F0F)));
+            } else {
+                const vec2 q0 = iq4_pairs[qs[l] & 0xFF];
+                const vec2 q1 = iq4_pairs[(qs[l] >> 8) & 0xFF];
+                const vec2 q2 = iq4_pairs[(qs[l] >> 16) & 0xFF];
+                const vec2 q3 = iq4_pairs[qs[l] >> 24];
+                v[l]     = vec4(q0.x, q1.x, q2.x, q3.x);
+                v[l + 2] = vec4(q0.y, q1.y, q2.y, q3.y);
             }
-            ibi += num_blocks_per_row;
         }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const float sum = dot(b[j][0], v[0]) + dot(b[j][1], v[1]) + dot(b[j][2], v[2]) + dot(b[j][3], v[3]);
+            temp[j][n] = fma(FLOAT_TYPE(db), FLOAT_TYPE(sum), temp[j][n]);
+        }
+        ibi += num_blocks_per_row;
     }
 }
 
@@ -84,7 +106,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
-    init_iq4_pairs(gl_WorkGroupSize);
+    if (IQ4_COMPUTE == 0) {
+        init_iq4_pairs(gl_WorkGroupSize);
+    }
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {

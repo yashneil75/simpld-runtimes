@@ -1,5 +1,6 @@
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-sink-internal.h"
+#include "idle-wait.h"
 #include "ssd/runtime.h"
 #include "ssd/testing.h"
 #include "ggml-ssd/gpu/provider.h"
@@ -72,9 +73,9 @@ template <typename Predicate>
 static void sink_poll(int microseconds, Predicate ready) {
     const auto deadline = sink_clock::now() + std::chrono::microseconds(microseconds);
     do {
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < 32; ) {
             if (ready()) { return; }
-            ssd::platform::cpu_relax();
+            i += ggml_cpu_idle_wait();
         }
     } while (sink_clock::now() < deadline);
 }

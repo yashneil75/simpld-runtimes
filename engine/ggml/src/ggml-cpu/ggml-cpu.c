@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
+#include "idle-wait.h"
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -3470,9 +3471,9 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
     // Perhaps, we can adjust it dynamically based on load and things.
     const uint64_t n_rounds = 1024UL * 128 * threadpool->poll;
 
-    for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; i++) {
+    for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; ) {
         // No new work. Keep polling.
-        ggml_thread_cpu_relax();
+        i += (uint64_t) ggml_cpu_idle_wait();
     }
 
     return state->pending;

@@ -48,6 +48,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/amx/mmq.cpp
         ggml-cpu/amx/mmq.h
         ggml-cpu/ggml-cpu-impl.h
+        ggml-cpu/idle-wait.h
         ggml-cpu/common.h
         ggml-cpu/binary-ops.h
         ggml-cpu/binary-ops.cpp

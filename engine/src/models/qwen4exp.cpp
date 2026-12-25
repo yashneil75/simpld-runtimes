@@ -1177,7 +1177,7 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, mctx_cur->get_r_keep(il), qkv_mixed,
             conv_kernel_size - 1, conv_channels, il);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -1266,21 +1266,10 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, b_src, b_dst));
     } else if (keeps_planes()) {
         attn_out = build_delta_net_planes(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
-    } else if (n_seq_tokens == 1 && cparams.fused_gdn_ar && cparams.offload_kqv && ssm_states_all->type == GGML_TYPE_F32) {
+    } else if (n_seq_tokens == 1 && cparams.fused_gdn_ar) {
         // Single-token decode: write the updated state directly into ssm_states_all (plane 0) to skip the state cpy.
-        const size_t row_size = ssm_states_all->nb[1];
-        const auto   head     = inp->mctx->get_head();
-        GGML_ASSERT(ssm_states_all->ne[0] == head_v_dim * head_v_dim * num_v_heads);
-        ggml_tensor * planes = ggml_view_3d(ctx0, ssm_states_all, ssm_states_all->ne[0], 1, n_seqs,
-                row_size, row_size, head * row_size);
-        ggml_tensor * gdn = ggml_gated_delta_net_planes(ctx0, q_conv, k_conv, v_conv, gate, beta, state, planes);
-        ggml_backend_buffer_t buf = ssm_states_all->buffer;
-        ggml_backend_dev_t    dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
-        if (!dev && buf && ggml_backend_buffer_is_host(buf) &&
-            model.dev_layer(il) && ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            dev = model.dev_layer(il);
-        }
-        if (dev && dev == model.dev_layer(il) && ggml_backend_dev_supports_op(dev, gdn)) {
+        ggml_tensor * gdn = build_delta_net_final(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, model.dev_layer(il));
+        if (gdn) {
             cb(gdn, LLAMA_TENSOR_NAME_FGDN_AR, il);
             attn_out = { ggml_reshape_4d(ctx0, gdn, head_v_dim, num_v_heads, 1, n_seqs), nullptr };
         }
@@ -1492,7 +1481,7 @@ ggml_tensor * llm_build_qwen4exp::build_conv_state_at(
 
     auto it = rs_rows.find(conv_states_all);
     if (it == rs_rows.end()) {
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        it = rs_rows.emplace(conv_states_all, build_rs_in_place(inp, conv_states_all, row_total, n_seqs)).first;
     }
     ggml_tensor * rows = it->second;
 

@@ -291,6 +291,8 @@ public:
     ggml_tensor * get_s_l(int32_t il) const;
 
     bool          is_replay_mode() const;
+    // whether the first n_seqs states are read from the very cells the ubatch writes
+    bool          states_in_place(uint32_t n_seqs) const;
     ggml_tensor * get_s_prev_l(int32_t il) const;
     ggml_tensor * get_s_replay_kv_l(int32_t il) const;
     ggml_tensor * get_s_replay_gb_l(int32_t il) const;

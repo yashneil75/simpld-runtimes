@@ -2015,6 +2015,19 @@ bool llama_memory_recurrent_context::is_replay_mode() const {
     return mem->replay_mode;
 }
 
+bool llama_memory_recurrent_context::states_in_place(uint32_t n_seqs) const {
+    // a replay cache saves the state from before the ubatch as well
+    if (is_full || mem->replay_mode || keep_cur >= 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        if (s_copy(i) != int32_t(mem->head + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ggml_tensor * llama_memory_recurrent_context::get_s_prev_l(int32_t il) const {
     return mem->s_prev_l[il];
 }

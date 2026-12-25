@@ -4412,6 +4412,96 @@ struct test_gated_delta_net_planes : public test_case {
     }
 };
 
+// ggml_gated_delta_net_planes updating the state in place, as one-token decode does: the state is the plane itself, and
+// with several tokens the plane's step is 0, so that it ends with the last token's state. The output holds the
+// attention and the cache after the op, which must match the CPU, and what the op gives without planes on each backend.
+struct test_gated_delta_net_in_place : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int     v_repeat;
+
+    int64_t n_self = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(head_count, head_size, n_seq_tokens, n_seqs, v_repeat);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double e = nmse(a, b, n);
+        for (const float * x : { a, b }) {
+            for (int64_t i = 0; i < n_self; i++) {
+                e = std::max(e, (double) fabsf(x[i] - x[n_self + i]));
+            }
+        }
+        return e;
+    }
+
+    test_gated_delta_net_in_place(int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs, int v_repeat)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), v_repeat(v_repeat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = head_size;
+        const int64_t H = head_count * v_repeat;
+        const int64_t D = S * S * H;
+        const int64_t n = n_seq_tokens;
+
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, n_seqs);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, n_seqs);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n, n_seqs);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_seqs + 1);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        const size_t row = cache->nb[1];
+
+        // the op without planes first, before the cache changes
+        ggml_tensor * ref   = ggml_gated_delta_net(ctx, q, k, v, g, beta, ggml_cont(ctx, ggml_view_2d(ctx, cache, D, n_seqs, row, row)));
+        ggml_tensor * other = ggml_cont(ctx, ggml_view_1d(ctx, cache, D, 0));
+        ggml_tensor * out   = ggml_concat(ctx, ggml_reshape_1d(ctx, ref, ggml_nelements(ref)), other, 0);
+        n_self = ggml_nelements(out);
+
+        // the sum's zero makes the in-place op depend on the reference
+        ggml_tensor * zero  = ggml_scale(ctx, ggml_sum(ctx, out), 0.0f);
+        ggml_tensor * state = ggml_view_2d(ctx, cache, D, n_seqs, row, row);
+        ggml_tensor * plane = ggml_view_3d(ctx, cache, D, 1, n_seqs, n > 1 ? 0 : row, row, row);
+        ggml_tensor * attn  = ggml_gated_delta_net_planes(ctx, ggml_add(ctx, q, zero), k, v, g, beta, state, plane);
+
+        ggml_tensor * after = ggml_cont(ctx, ggml_view_1d(ctx, cache, D * n_seqs, row));
+        ggml_tensor * first = ggml_cont(ctx, ggml_view_1d(ctx, cache, D, 0));
+        ggml_tensor * self  = ggml_concat(ctx, ggml_reshape_1d(ctx, attn, ggml_nelements(attn)), after, 0);
+        return ggml_concat(ctx, ggml_concat(ctx, self, first, 0), out, 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const float qk = sqrtf(3.0f / head_size);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -1.0f, -0.01f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
+                init_tensor_uniform(t, -qk, qk);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -9973,6 +10063,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_I32, {256, 2, 3, 4}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_I32, {256, 2, 3, 4}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_I32, GGML_TYPE_F32, {256, 2, 3, 4}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_F32, {256, 2, 3, 4}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_F32, {256, 2, 3, 4}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_I32, GGML_TYPE_F32, {256, 2, 3, 4}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {256, 4, 3, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {256, 4, 3, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
@@ -11546,6 +11638,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_planes(2, 32, 514, 1, 1, false, 515, false));
     test_cases.emplace_back(new test_gated_delta_net_planes(2, 32, 1026, 2, 1, true, 1027, false));
 
+    // the state updated in place: one token, NemoChonk's three updates a token, two sequences, two dispatches
+    test_cases.emplace_back(new test_gated_delta_net_in_place(16, 128, 1, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net_in_place(8, 64, 3, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net_in_place(4, 32, 3, 2, 2));
+    test_cases.emplace_back(new test_gated_delta_net_in_place(4, 128, 1, 2, 1));
+    test_cases.emplace_back(new test_gated_delta_net_in_place(2, 32, 514, 1, 1));
+
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
     test_cases.emplace_back(new test_llama(2, true));
@@ -11564,7 +11663,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
-
     // Conv2d: K=CRS=NPQ=4096 matmul performance
     uint32_t                        iwh_idx  = 0;
     uint32_t                        kwh_idx  = 1;

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-impl.h"
 
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -441,7 +442,7 @@ ggml_tensor * llm_build_nemochonk::build_gdp(llm_graph_input_rs * inp, ggml_tens
     const int64_t state_cols = d_conv - 1;
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-    ggml_tensor * conv_state = build_rs(inp, conv_states_all, hparams.n_embd_r(), s);
+    ggml_tensor * conv_state = build_rs_in_place(inp, conv_states_all, hparams.n_embd_r(), s);
     conv_state = ggml_reshape_3d(ctx0, conv_state, state_cols, channels, s);
 
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_state, ggml_transpose(ctx0, qkv), 0);
@@ -483,7 +484,7 @@ ggml_tensor * llm_build_nemochonk::build_gdp(llm_graph_input_rs * inp, ggml_tens
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
 
     ggml_tensor * states_all = mctx_cur->get_s_l(il);
-    ggml_tensor * state = ggml_reshape_4d(ctx0, build_rs(inp, states_all, hparams.n_embd_s(), s), d, d, h, s);
+    ggml_tensor * state = ggml_reshape_4d(ctx0, build_rs_in_place(inp, states_all, hparams.n_embd_s(), s), d, d, h, s);
 
     ggml_tensor * q_in = ggml_reshape_4d(ctx0, q,     d, h, t * r, s);
     ggml_tensor * k_in = ggml_reshape_4d(ctx0, k,     d, h, t * r, s);
@@ -494,7 +495,15 @@ ggml_tensor * llm_build_nemochonk::build_gdp(llm_graph_input_rs * inp, ggml_tens
     std::pair<ggml_tensor *, ggml_tensor *> attn_out;
     if (keeps_planes() && inp->keep < 0) {
         attn_out = build_delta_net_planes(inp, states_all, q_in, k_in, v_in, g_in, b_in, state, il, r);
-    } else {
+    } else if (t == 1 && inp->keep < 0 && cparams.fused_gdn_ch) {
+        // one token: its updates write the state straight into the cache
+        ggml_tensor * gdn = build_delta_net_final(inp, states_all, q_in, k_in, v_in, g_in, b_in, state, model.dev_layer(il));
+        if (gdn) {
+            cb(gdn, LLAMA_TENSOR_NAME_FGDN_CH, il);
+            attn_out = { ggml_reshape_4d(ctx0, gdn, d, h, r, s), nullptr };
+        }
+    }
+    if (!attn_out.first) {
         attn_out = build_delta_net_keep(inp, q_in, k_in, v_in, g_in, b_in, state, il, r);
     }
 

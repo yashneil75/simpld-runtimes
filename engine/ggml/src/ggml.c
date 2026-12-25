@@ -6829,7 +6829,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     if (planes) {
         // the state after each token, written in place: a plane a token, rows of the state
         GGML_ASSERT(planes->type == GGML_TYPE_F32);
-        GGML_ASSERT(planes->ne[0] == S_v * S_v * H && planes->ne[1] >= n_tokens && planes->ne[2] == n_seqs && planes->ne[3] == 1);
+        GGML_ASSERT(planes->ne[0] == S_v * S_v * H && (planes->ne[1] >= n_tokens || (planes->ne[1] == 1 && planes->nb[1] == 0)) && planes->ne[2] == n_seqs && planes->ne[3] == 1);
         GGML_ASSERT(planes->nb[0] == sizeof(float) && planes->nb[1] % sizeof(float) == 0 && planes->nb[2] % sizeof(float) == 0);
     }
 

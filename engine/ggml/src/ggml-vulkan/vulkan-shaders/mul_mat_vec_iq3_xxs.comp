@@ -1,6 +1,7 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+#define A_WORDS
 #include "mul_mat_vec_base.glsl"
 #include "iq_sign.glsl"
 
@@ -9,6 +10,50 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx = i * QUANT_K + 16 * itid;
+    const uint ib32 = itid / 2; // 0..7
+
+    // read the input once and reuse it for every row
+    vec4 b[NUM_COLS][4];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b_idx = (j*p.batch_stride_b + b_offset + y_idx) / 4;
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            b[j][l] = vec4(data_b_v4[b_idx + l]);
+        }
+    }
+
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint hw = ibi * 49 + 1; // 98-byte blocks
+        const uint qs4 = a_words_load4(hw + 2 * itid);
+        const uint signscale = a_words_load4(hw + QUANT_K / 8 + 2 * ib32);
+        const float db = float(data_a[ibi].d) * (0.25 + 0.5 * float(signscale >> 28));
+
+        FLOAT_TYPE sum[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            sum[j] = FLOAT_TYPE(0);
+        }
+        [[unroll]] for (uint l = 0; l < 2; ++l) {
+            const uint qs = (qs4 >> (16 * l)) & 0xFFFF;
+            const uint sign7 = bitfieldExtract(signscale, 7 * int(2 * (itid & 1) + l), 7);
+            // bit 7 is not stored: the number of negated values is always even
+            const uint sign = sign7 | ((bitCount(sign7) & 1) << 7);
+            const vec4 v0 = iq_apply_sign4(iq3xxs_grid[qs & 0xFF], sign);
+            const vec4 v1 = iq_apply_sign4(iq3xxs_grid[qs >> 8], sign >> 4);
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                sum[j] += FLOAT_TYPE(dot(b[j][2*l], v0) + dot(b[j][2*l + 1], v1));
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] = fma(FLOAT_TYPE(db), sum[j], temp[j][n]);
+        }
+        ibi += num_blocks_per_row;
+    }
+}
+
+// With several columns: half of the values at a time, so that fewer inputs are held in registers.
+void calc_superblock_cols(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 16 * itid;
     const uint ib32 = itid / 2; // 0..7
 
@@ -62,7 +107,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
 
     [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
-        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+        if (NUM_COLS == 1) {
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+        } else {
+            calc_superblock_cols(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+        }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }

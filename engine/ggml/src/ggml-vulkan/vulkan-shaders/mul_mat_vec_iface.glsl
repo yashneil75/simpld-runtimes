@@ -16,6 +16,25 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
 
+#if defined(A_WORDS)
+// The blocks as plain 32-bit words. A block is a few hundred bits, and reading it in 8- and 16-bit pieces makes each
+// piece a memory request of its own; a matvec does little arithmetic per value, so those requests are what it waits
+// for. Reads from here take a run of adjacent words, which compilers merge into one request.
+layout (binding = 0) readonly buffer A_WORDS32 {uint data_a_words[];};
+
+// 4 or 8 bytes from the 16-bit offset hw
+uint a_words_load4(const uint hw) {
+    const uint w = hw >> 1;
+    const uvec2 v = uvec2(data_a_words[w], data_a_words[w + 1]);
+    return (hw & 1) == 0 ? v.x : ((v.x >> 16) | (v.y << 16));
+}
+uvec2 a_words_load8(const uint hw) {
+    const uint w = hw >> 1;
+    const uvec3 v = uvec3(data_a_words[w], data_a_words[w + 1], data_a_words[w + 2]);
+    return (hw & 1) == 0 ? v.xy : ((v.xy >> 16) | (v.yz << 16));
+}
+#endif
+
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 #ifdef B_TYPEV2
 layout (binding = 1) readonly buffer BV2 {B_TYPEV2 data_b_v2[];};

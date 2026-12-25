@@ -199,9 +199,12 @@ void main() {
         attn_off += S_V * H;
 
 #ifdef PLANES
-        const uint plane_base = (n_tokens - 1 - t) * sp1 + seq_id * sp2 + head_id * state_size + col * S_V + lane;
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_planes[plane_base + r * LANES_PER_COLUMN] = s_shard[r];
+        // a single plane (sp1 == 0) needs the dispatch's last state only
+        if (sp1 != 0 || t + 1 == t_end) {
+            const uint plane_base = (n_tokens - 1 - t) * sp1 + seq_id * sp2 + head_id * state_size + col * S_V + lane;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_planes[plane_base + r * LANES_PER_COLUMN] = s_shard[r];
+            }
         }
 #endif
     }

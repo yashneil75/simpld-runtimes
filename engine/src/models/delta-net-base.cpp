@@ -536,6 +536,40 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     return { output, state };
 }
 
+ggml_tensor * llm_build_delta_net_base::build_delta_net_final(
+        llm_graph_input_rs * inp,
+               ggml_tensor * states_all,
+               ggml_tensor * q,
+               ggml_tensor * k,
+               ggml_tensor * v,
+               ggml_tensor * g,
+               ggml_tensor * b,
+               ggml_tensor * s,
+                       ggml_backend_dev_t dev_layer) {
+    if (!cparams.offload_kqv || states_all->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    const int64_t n_seqs   = v->ne[3];
+    const size_t  row_size = states_all->nb[1];
+    GGML_ASSERT(states_all->ne[0] == v->ne[0] * v->ne[0] * v->ne[1]);
+    // one plane with a step of 0: every token writes it, the last one's state stays
+    ggml_tensor * plane  = ggml_view_3d(ctx0, states_all, states_all->ne[0], 1, n_seqs,
+            v->ne[2] > 1 ? 0 : row_size, row_size, inp->mctx->get_head() * row_size);
+    ggml_tensor * output = ggml_gated_delta_net_planes(ctx0, q, k, v, g, b, s, plane);
+
+    // it writes in place, so it must run where the cache is
+    ggml_backend_buffer_t buf = states_all->buffer;
+    ggml_backend_dev_t    dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
+    if (!dev && buf && ggml_backend_buffer_is_host(buf) &&
+        dev_layer && ggml_backend_dev_type(dev_layer) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        dev = dev_layer;
+    }
+    if (!dev || dev != dev_layer || !ggml_backend_dev_supports_op(dev, output)) {
+        return nullptr;
+    }
+    return output;
+}
+
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net_keep(
         llm_graph_input_rs * inp,
                ggml_tensor * q,

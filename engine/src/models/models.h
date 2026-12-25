@@ -105,6 +105,19 @@ struct llm_build_delta_net_base : public llm_graph_context {
                        int   il,
                    int64_t   n_upd = 1);
 
+    // The delta net with only its final state kept, written in place into plane 0 of `states_all`: the output,
+    // [S_v*H, n_tokens*n_seqs], or nullptr where the op cannot write the cache in place.
+    ggml_tensor * build_delta_net_final(
+        llm_graph_input_rs * inp,
+               ggml_tensor * states_all,
+               ggml_tensor * q,
+               ggml_tensor * k,
+               ggml_tensor * v,
+               ggml_tensor * g,
+               ggml_tensor * b,
+               ggml_tensor * s,
+                       ggml_backend_dev_t dev_layer);
+
     // For a ubatch that keeps a requested state (llm_graph_input_rs::keep, the number k of its tokens before the
     // requested place, see llama_state_seq_keep_at): the delta net on tokens [0, k) from the state the ubatch starts
     // with, the state after them copied into the memory's kept row, and the delta net on [k, n) from that state, the
