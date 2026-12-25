@@ -3598,6 +3598,64 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 #endif
 }
 
+#if defined(__AVX2__)
+// Eight 9-bit codes to their 32 weights, by scalar loads or by a gather: which is faster differs between cores, even
+// between the performance and efficiency cores of one CPU. Both give the same bits.
+static inline __m256i iq3s_lookup_insert(const uint8_t * GGML_RESTRICT qs, uint32_t h) {
+    uint64_t w;
+    memcpy(&w, qs, 8);
+    const __m128i a = _mm_insert_epi32(_mm_cvtsi32_si128(iq3s_grid[( w        & 255) | ((h << 8) & 256)]),
+                                                         iq3s_grid[((w >>  8) & 255) | ((h << 7) & 256)], 1);
+    const __m128i b = _mm_insert_epi32(_mm_cvtsi32_si128(iq3s_grid[((w >> 16) & 255) | ((h << 6) & 256)]),
+                                                         iq3s_grid[((w >> 24) & 255) | ((h << 5) & 256)], 1);
+    const __m128i c = _mm_insert_epi32(_mm_cvtsi32_si128(iq3s_grid[((w >> 32) & 255) | ((h << 4) & 256)]),
+                                                         iq3s_grid[((w >> 40) & 255) | ((h << 3) & 256)], 1);
+    const __m128i d = _mm_insert_epi32(_mm_cvtsi32_si128(iq3s_grid[((w >> 48) & 255) | ((h << 2) & 256)]),
+                                                         iq3s_grid[ (w >> 56)        | ((h << 1) & 256)], 1);
+    return MM256_SET_M128I(_mm_unpacklo_epi64(c, d), _mm_unpacklo_epi64(a, b));
+}
+
+static inline __m256i iq3s_lookup_gather(const uint8_t * GGML_RESTRICT qs, uint32_t h) {
+    const __m256i high = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h),
+        _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)), _mm256_set1_epi32(256));
+    const __m256i low = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) qs));
+    return _mm256_i32gather_epi32((const int *) iq3s_grid, _mm256_or_si256(low, high), 4);
+}
+
+GGML_ALWAYS_INLINE float iq3_s_row_avx2(int nb, const block_iq3_s * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y,
+        const int gather) {
+    static const uint8_t k_byte[32] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                       2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
+    static const uint8_t k_bit[32]  = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+                                       1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const __m256i byte = _mm256_loadu_si256((const __m256i *) k_byte);
+    const __m256i bit  = _mm256_loadu_si256((const __m256i *) k_bit);
+
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        uint32_t scales;
+        memcpy(&scales, x[i].scales, 4);
+        __m256i sumi = _mm256_setzero_si256();
+        for (int k = 0; k < QK_K/32; ++k) {
+            const uint8_t * qs = x[i].qs + 8*k;
+            const __m256i q3 = gather ? iq3s_lookup_gather(qs, x[i].qh[k]) : iq3s_lookup_insert(qs, x[i].qh[k]);
+            uint32_t signs;
+            memcpy(&signs, x[i].signs + 4*k, 4);
+            const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(
+                _mm256_shuffle_epi8(_mm256_set1_epi32((int) signs), byte), bit), bit);
+            const __m256i q8  = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32*k));
+            const __m256i q8s = _mm256_sub_epi8(_mm256_xor_si256(neg, q8), neg);
+            const __m256i dot = _mm256_maddubs_epi16(q3, q8s);
+            const short scale = (short) (2*((scales >> (4*k)) & 0xf) + 1);
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot, _mm256_set1_epi16(scale)));
+        }
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accumf);
+    }
+    return hsum_float_8(accumf);
+}
+#endif
+
 void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
@@ -3612,87 +3670,7 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_K;
 
 #if defined(__AVX2__)
-
-   static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-                                       0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
-   };
-
-    static const uint8_t k_mask2[32] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-                                        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-    };
-
-    const __m256i mask1 = _mm256_loadu_si256((const __m256i*)k_mask1);
-    const __m256i mask2 = _mm256_loadu_si256((const __m256i*)k_mask2);
-
-    const __m256i idx_shift = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
-    const __m256i idx_mask  = _mm256_set1_epi32(256);
-
-    typedef union {
-        __m256i  vec[2];
-        uint32_t index[16];
-    } index_t;
-
-    index_t idx;
-
-    __m256 accumf = _mm256_setzero_ps();
-    for (int i = 0; i < nb; ++i) {
-        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
-        const uint8_t * GGML_RESTRICT qs = x[i].qs;
-        const uint8_t * GGML_RESTRICT qh = x[i].qh;
-        const uint16_t * GGML_RESTRICT signs = (const uint16_t *)x[i].signs;
-        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
-        __m256i sumi1 = _mm256_setzero_si256();
-        __m256i sumi2 = _mm256_setzero_si256();
-        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
-            const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
-            const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
-            const __m256i idx_l = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)qs)); qs += 16;
-            idx.vec[0] = _mm256_set1_epi32(qh[ib32+0]);
-            idx.vec[1] = _mm256_set1_epi32(qh[ib32+1]);
-            idx.vec[0] = _mm256_and_si256(_mm256_sllv_epi32(idx.vec[0], idx_shift), idx_mask);
-            idx.vec[1] = _mm256_and_si256(_mm256_sllv_epi32(idx.vec[1], idx_shift), idx_mask);
-            idx.vec[0] = _mm256_or_si256(idx.vec[0], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(idx_l)));
-            idx.vec[1] = _mm256_or_si256(idx.vec[1], _mm256_cvtepi16_epi32(_mm256_extractf128_si256(idx_l, 1)));
-
-            // At leat on my CPU (Ryzen 7950X), using _mm256_i32gather_epi32 is slower than _mm256_set_epi32. Strange.
-            //const __m256i q2_1 = _mm256_i32gather_epi32((const int *)iq3s_grid, idx.vec[0], 4);
-            //const __m256i q2_2 = _mm256_i32gather_epi32((const int *)iq3s_grid, idx.vec[1], 4);
-            const __m256i q2_1 = _mm256_set_epi32(
-                    iq3s_grid[idx.index[7]], iq3s_grid[idx.index[6]], iq3s_grid[idx.index[5]], iq3s_grid[idx.index[4]],
-                    iq3s_grid[idx.index[3]], iq3s_grid[idx.index[2]], iq3s_grid[idx.index[1]], iq3s_grid[idx.index[0]]
-            );
-            const __m256i q2_2 = _mm256_set_epi32(
-                    iq3s_grid[idx.index[15]], iq3s_grid[idx.index[14]], iq3s_grid[idx.index[13]], iq3s_grid[idx.index[12]],
-                    iq3s_grid[idx.index[11]], iq3s_grid[idx.index[10]], iq3s_grid[idx.index[ 9]], iq3s_grid[idx.index[ 8]]
-            );
-
-            __m256i aux256 = _mm256_set1_epi32(signs[0] | (signs[1] << 16));
-            aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256,mask1), mask2);
-            const __m256i s2_1 = _mm256_cmpeq_epi8(aux256, mask2);
-            const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1);
-
-            aux256 = _mm256_set1_epi32(signs[2] | (signs[3] << 16));
-            aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256,mask1), mask2);
-            const __m256i s2_2 = _mm256_cmpeq_epi8(aux256, mask2);
-            const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);
-
-            signs += 4;
-
-            const __m256i dot1  = _mm256_maddubs_epi16(q2_1, q8s_1);
-            const __m256i dot2  = _mm256_maddubs_epi16(q2_2, q8s_2);
-            const uint16_t ls1 = x[i].scales[ib32/2] & 0xf;
-            const uint16_t ls2 = x[i].scales[ib32/2] >>  4;
-            const __m256i p1 = _mm256_madd_epi16(dot1, _mm256_set1_epi16(2*ls1+1));
-            const __m256i p2 = _mm256_madd_epi16(dot2, _mm256_set1_epi16(2*ls2+1));
-            sumi1 = _mm256_add_epi32(sumi1, p1);
-            sumi2 = _mm256_add_epi32(sumi2, p2);
-        }
-
-        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accumf);
-
-    }
-
-    *s = hsum_float_8(accumf);
+    *s = iq3_s_row_avx2(nb, x, y, 0);
 
 #elif defined(__AVX__)
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
@@ -5813,6 +5791,53 @@ void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, int n_rows, const void * GGML_RESTRIC
     }
 }
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(_WIN32)
+__declspec(dllimport) unsigned long __stdcall GetCurrentProcessorNumber(void);
+#elif defined(__linux__)
+extern int sched_getcpu(void);
+#endif
+
+static int x86_current_cpu(void) {
+#if defined(_WIN32)
+    return (int) GetCurrentProcessorNumber();
+#elif defined(__linux__)
+    return sched_getcpu();
+#else
+    return -1;
+#endif
+}
+
+static void iq3_s_rows_avx2(int nb, int n_rows, const char * vx, size_t bx, const block_q8_K * y, float * out, int gather) {
+    if (gather) {
+        for (int r = 0; r < n_rows; ++r) { out[r] = iq3_s_row_avx2(nb, (const block_iq3_s *) (vx + (size_t) r*bx), y, 1); }
+    } else {
+        for (int r = 0; r < n_rows; ++r) { out[r] = iq3_s_row_avx2(nb, (const block_iq3_s *) (vx + (size_t) r*bx), y, 0); }
+    }
+}
+
+// One input column. The first call on a core times both lookups on its own rows and keeps the faster for that core.
+static void iq3_s_rows_1(int nb, int n_rows, const char * vx, size_t bx, const block_q8_K * y, float * out) {
+    static volatile uint8_t choice[1024]; // 0: unknown, 1: insert, 2: gather
+    const int cpu = x86_current_cpu();
+    const int known = cpu >= 0 && cpu < 1024 ? choice[cpu] : 1;
+    if (known || n_rows < 16) {
+        iq3_s_rows_avx2(nb, n_rows, vx, bx, y, out, known == 2);
+        return;
+    }
+    uint64_t best[2] = { UINT64_MAX, UINT64_MAX };
+    iq3_s_rows_avx2(nb, 16, vx, bx, y, out, 0); // brings the rows into the cache
+    for (int rep = 0; rep < 8; ++rep) {
+        const uint64_t start = __rdtsc();
+        iq3_s_rows_avx2(nb, 16, vx, bx, y, out, rep & 1);
+        const uint64_t took = __rdtsc() - start;
+        if (took < best[rep & 1]) { best[rep & 1] = took; }
+    }
+    if (x86_current_cpu() == cpu) { choice[cpu] = best[1] < best[0] ? 2 : 1; }
+    iq3_s_rows_avx2(nb, n_rows - 16, vx + 16*bx, bx, y, out + 16, best[1] < best[0]);
+}
+#endif
+
 void ggml_vec_dot_iq3_s_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols) {
     assert(n % QK_K == 0 && n_cols >= 1 && n_cols <= 4);
@@ -5821,6 +5846,7 @@ void ggml_vec_dot_iq3_s_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT 
     }
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     switch (n_cols) {
+        case 1: iq3_s_rows_1(n / QK_K, n_rows, (const char *) vx, bx, (const block_q8_K *) vy[0], out[0]); return;
         case 2: ggml_vec_dot_iq3_s_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;
         case 3: ggml_vec_dot_iq3_s_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 3); return;
         case 4: ggml_vec_dot_iq3_s_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 4); return;

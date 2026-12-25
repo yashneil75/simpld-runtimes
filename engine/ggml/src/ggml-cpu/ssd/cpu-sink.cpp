@@ -1117,6 +1117,7 @@ struct ssd_cpu_sink {
     // Selected from the expert tensor types by prepare(); up and gate share one quantized input.
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
     ggml_vec_dot_rows_t rows_up_gate = nullptr;
+    ggml_vec_dot_rows_t rows_up = nullptr, rows_down = nullptr; // many weight rows in one call, where the type has it
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     bool bf16_up_gate = false, bf16_down = false;
 
@@ -1943,9 +1944,17 @@ struct ssd_cpu_sink {
                 const float us = w.up_scale;
                 const float gs = w.gate_scale;
                 if (!is_down && ssd_cpu_sink_is_ungated(activation_kind)) {
+                    if (rows_up && begin < end) {
+                        const void * in = w.input;
+                        float * out = w.hidden + begin;
+                        rows_up(latent, end - begin, w.up + begin * row_bytes_up, row_bytes_up, &in, &out, 1);
+                    } else {
+                        for (int row = begin; row < end; ++row) {
+                            dot_up(latent, &w.hidden[row], 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                        }
+                    }
                     for (int row = begin; row < end; ++row) {
-                        float value;
-                        dot_up(latent, &value, 0, w.up + row * row_bytes_up, 0, w.input, 0, 1);
+                        float value = w.hidden[row];
                         if (pre_weight) { value *= pw; }
                         else if (ub) { value += ub[row]; }
                         if (has_us) { value *= us; }
@@ -2118,6 +2127,15 @@ struct ssd_cpu_sink {
                             float value;
                             dot_down(hidden, &value, 0, w.down + size_t(row) * row_bytes_down, 0, w.down_quant, 0, 1);
                             store_down(row, value);
+                        }
+                    } else if (rows_down) {
+                        float values[64];
+                        float * out = values;
+                        const void * in = w.down_quant;
+                        for (int row = begin; row < end; row += 64) {
+                            const int n = std::min(64, end - row);
+                            rows_down(hidden, n, w.down + size_t(row) * row_bytes_down, row_bytes_down, &in, &out, 1);
+                            for (int j = 0; j < n; ++j) { store_down(row + j, values[j]); }
                         }
                     } else {
                         for (int row = begin; row < end; ++row) {
@@ -5294,6 +5312,7 @@ struct ssd_cpu_sink {
         const ssd_cpu_expert_kernels & k = kernels_of(index);
         const int32_t layer = layout.layers[index].id;
         dot_up = k.dot[SSD_EXPERT_UP]; dot_gate = k.dot[SSD_EXPERT_GATE]; dot_down = k.dot[SSD_EXPERT_DOWN];
+        rows_up = k.rows[SSD_EXPERT_UP]; rows_down = k.rows[SSD_EXPERT_DOWN];
         const auto & format = layout.formats[layout.layers[index].format];
         const auto up_type = ggml_type(format.role[SSD_EXPERT_UP].type);
         // The validated input rows can share any matching up/gate row kernel.
