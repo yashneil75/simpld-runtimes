@@ -29,7 +29,19 @@ The first run measures the machine and picks its settings from that; there is no
 
 ## What is faster
 
-<!-- results -->
+Tokens per second against the InferSSD revision this fork starts from (`27a3cceb`), on a laptop with an Intel Core Ultra 9 285H, its Arc 140T integrated GPU (Vulkan) and 32 GB of memory:
+
+| Model | | InferSSD | This fork | |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B, 2.6 bits per weight | decode, speculative | 13.7 | 17.1 | +25% |
+| | decode, 4,191-token prompt, not speculative | 10.9 | 13.5 | +24% |
+| | prefill | 62.7 | 62.8 | same |
+| NemoChonk-Nano-95B-A7B, IQ3_XXS | decode | 5.4 | 5.7 | +5% |
+| | prefill | 31.5 | 36.3 | +15% |
+
+Unless noted, each is the mean of four runs on a prompt of about 550 tokens, the two builds alternating; the long-prompt row is one run each. Runs vary by 5 to 10%, so read the NemoChonk decode figure as a small gain at most: on its 4,155-token prompt, prefill went from 43.0 to 47.9 and decode did not change (4.5 and 4.3). A laptop's speed also drifts with its temperature.
+
+On both long prompts the two builds generated the same tokens. The new shaders add in a different order, so probabilities can differ in their last digits, as they do between GPUs.
 
 The changes are not tied to one machine or model:
 
