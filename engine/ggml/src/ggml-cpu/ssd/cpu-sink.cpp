@@ -177,6 +177,7 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
             return k;
         }
         k.dot[r] = traits[r]->vec_dot;
+        k.rows[r] = traits[r]->vec_dot_rows;
         k.row_bytes[r] = size_t(f.role[r].row_bytes);
     }
     if (traits[SSD_EXPERT_GATE] && traits[SSD_EXPERT_GATE]->vec_dot_type != traits[SSD_EXPERT_UP]->vec_dot_type) {

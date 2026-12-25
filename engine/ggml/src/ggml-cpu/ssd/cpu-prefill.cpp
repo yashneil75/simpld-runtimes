@@ -202,6 +202,9 @@ struct ssd_cpu_prefill {
     prefill_vm_buffer<uint8_t> quant_input, quant_hidden;
     // up and gate may be of different types, each with its own vec_dot, against one quantized input
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
+    // The same dots over up to four columns, which decode a weight row once for all of them. Set for a phase only when
+    // each of its roles has one and no whole-format kernel (MXFP4, BF16) takes the phase.
+    ggml_vec_dot_rows_t rows_up = nullptr, rows_gate = nullptr, rows_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     int latent = 0, hidden = 0;
     int ntokens = 0, nslots = 0;
@@ -362,6 +365,11 @@ struct ssd_cpu_prefill {
         dot_up = k->dot[SSD_EXPERT_UP];
         dot_gate = k->dot[SSD_EXPERT_GATE];
         dot_down = k->dot[SSD_EXPERT_DOWN];
+        const bool rows_up_phase = !active_mxfp4_gemm && !bf16_up && !bf16_gate && k->rows[SSD_EXPERT_UP] &&
+            (ungated || k->rows[SSD_EXPERT_GATE]);
+        rows_up = rows_up_phase ? k->rows[SSD_EXPERT_UP] : nullptr;
+        rows_gate = rows_up_phase && !ungated ? k->rows[SSD_EXPERT_GATE] : nullptr;
+        rows_down = !active_mxfp4_gemm && !bf16_down ? k->rows[SSD_EXPERT_DOWN] : nullptr;
         quantize_input = k->quantize_input;
         quantize_hidden = k->quantize_hidden;
         row_bytes_up = k->row_bytes[SSD_EXPERT_UP];
@@ -431,6 +439,89 @@ struct ssd_cpu_prefill {
         const bool bf16_phase = self.down_phase ? self.bf16_down : (self.bf16_up || self.bf16_gate);
         const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : bf16_phase ? 4 : 1;
         const bool use_column_block = (self.active_mxfp4_gemm == 2 || bf16_phase) && self.column_block > 0;
+        // What follows a row's dots, whichever kernel computed them: weight, bias, scale and activation of up and gate,
+        // then the bias, scale and route weights of down.
+        auto finish_ungated = [&](int row, size_t column, float value) {
+            if (self.activation_config.weight_before_ffn) { value *= self.weights[columns[column].slots.front()]; }
+            else if (self.up_bias_row) { value += self.up_bias_row[row]; }
+            if (self.has_up_scale) { value *= self.up_scale_val; }
+            self.activation[column * self.hidden + row] = ssd_cpu_sink_ungated_activate(
+                value, self.activation_config.kind, self.activation_config.swiglu_limit);
+        };
+        auto finish_up_gate = [&](int row, size_t column, size_t count, float * u, float * g) {
+            if (self.activation_config.weight_before_ffn) {
+                for (size_t offset = 0; offset < count; ++offset) {
+                    const float w = self.weights[columns[column + offset].slots.front()];
+                    u[offset] *= w;
+                    g[offset] *= w;
+                }
+            } else {
+                if (self.up_bias_row) {
+                    const float ub = self.up_bias_row[row];
+                    for (size_t offset = 0; offset < count; ++offset) { u[offset] += ub; }
+                }
+                if (self.gate_bias_row) {
+                    const float gb = self.gate_bias_row[row];
+                    for (size_t offset = 0; offset < count; ++offset) { g[offset] += gb; }
+                }
+            }
+            if (self.has_up_scale) {
+                const float us = self.up_scale_val;
+                for (size_t offset = 0; offset < count; ++offset) { u[offset] *= us; }
+            }
+            if (self.has_gate_scale) {
+                const float gs = self.gate_scale_val;
+                for (size_t offset = 0; offset < count; ++offset) { g[offset] *= gs; }
+            }
+            for (size_t offset = 0; offset < count; ++offset) {
+                float value;
+                if (ssd_cpu_sink_is_vec_glu(self.activation_config.kind)) {
+                    // g and u as they are: the chunk is gated once complete
+                    self.activation_up[(column + offset) * self.hidden + row] = u[offset];
+                    value = g[offset];
+                } else if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
+                    const float limit = self.activation_config.swiglu_limit;
+                    const float gate_value = std::min(g[offset], limit);
+                    const float up_value = std::clamp(u[offset], -limit, limit);
+                    value = gate_value / (1.0f + std::exp(-gate_value)) * up_value;
+                } else {
+                    const float beta = self.activation_config.situ_beta;
+                    const float linear_beta = self.activation_config.situ_linear_beta;
+                    const float a = (beta * std::tanh(g[offset] * (1.0f / beta))) *
+                            (1.0f / (1.0f + std::exp(-g[offset])));
+                    if (linear_beta > 0.0f) {
+                        u[offset] = linear_beta * std::tanh(u[offset] * (1.0f / linear_beta));
+                    }
+                    value = a * u[offset];
+                }
+                self.activation[(column + offset) * self.hidden + row] = value;
+            }
+        };
+        auto finish_down = [&](int row, size_t column, size_t count, float * values) {
+            if (self.down_bias_row) {
+                const float db = self.down_bias_row[row];
+                for (size_t offset = 0; offset < count; ++offset) { values[offset] += db; }
+            }
+            if (self.has_down_scale) {
+                const float ds = self.down_scale_val;
+                for (size_t offset = 0; offset < count; ++offset) { values[offset] *= ds; }
+            }
+            for (size_t offset = 0; offset < count; ++offset) {
+                const auto & current = columns[column + offset];
+                if (self.activation_config.post_exp_norm) {
+                    self.post_exp_output[(column + offset) * self.latent + row] = values[offset];
+                } else {
+                    for (int route : current.slots) {
+                        // Store each slot's separate multiplication before
+                        // the final ordered additions. Never fuse scale/sum.
+                        volatile float scaled = self.activation_config.weight_before_ffn
+                            ? values[offset]
+                            : values[offset] * self.weights[route];
+                        self.routed_output[static_cast<size_t>(route) * self.latent + row] = scaled;
+                    }
+                }
+            }
+        };
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
             if (!self.down_phase && ssd_cpu_sink_is_ungated(self.activation_config.kind)) {
                 const void * up = self.up_data + row * self.row_bytes_up;
@@ -438,11 +529,7 @@ struct ssd_cpu_prefill {
                     const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
                     float value;
                     self.dot_up(self.latent, &value, 0, up, 0, input, 0, 1);
-                    if (self.activation_config.weight_before_ffn) { value *= self.weights[columns[column].slots.front()]; }
-                    else if (self.up_bias_row) { value += self.up_bias_row[row]; }
-                    if (self.has_up_scale) { value *= self.up_scale_val; }
-                    self.activation[column * self.hidden + row] = ssd_cpu_sink_ungated_activate(
-                        value, self.activation_config.kind, self.activation_config.swiglu_limit);
+                    finish_ungated(row, column, value);
                 }
                 return;
             }
@@ -475,53 +562,7 @@ struct ssd_cpu_prefill {
                             self.dot_gate(self.latent, g + offset, 0, gate, 0, last, 0, 1);
                         }
                     }
-                    if (self.activation_config.weight_before_ffn) {
-                        for (size_t offset = 0; offset < count; ++offset) {
-                            const float w = self.weights[columns[column + offset].slots.front()];
-                            u[offset] *= w;
-                            g[offset] *= w;
-                        }
-                    } else {
-                        if (self.up_bias_row) {
-                            const float ub = self.up_bias_row[row];
-                            for (size_t offset = 0; offset < count; ++offset) { u[offset] += ub; }
-                        }
-                        if (self.gate_bias_row) {
-                            const float gb = self.gate_bias_row[row];
-                            for (size_t offset = 0; offset < count; ++offset) { g[offset] += gb; }
-                        }
-                    }
-                    if (self.has_up_scale) {
-                        const float us = self.up_scale_val;
-                        for (size_t offset = 0; offset < count; ++offset) { u[offset] *= us; }
-                    }
-                    if (self.has_gate_scale) {
-                        const float gs = self.gate_scale_val;
-                        for (size_t offset = 0; offset < count; ++offset) { g[offset] *= gs; }
-                    }
-                    for (size_t offset = 0; offset < count; ++offset) {
-                        float value;
-                        if (ssd_cpu_sink_is_vec_glu(self.activation_config.kind)) {
-                            // g and u as they are: the chunk is gated once complete
-                            self.activation_up[(column + offset) * self.hidden + row] = u[offset];
-                            value = g[offset];
-                        } else if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) {
-                            const float limit = self.activation_config.swiglu_limit;
-                            const float gate_value = std::min(g[offset], limit);
-                            const float up_value = std::clamp(u[offset], -limit, limit);
-                            value = gate_value / (1.0f + std::exp(-gate_value)) * up_value;
-                        } else {
-                            const float beta = self.activation_config.situ_beta;
-                            const float linear_beta = self.activation_config.situ_linear_beta;
-                            const float a = (beta * std::tanh(g[offset] * (1.0f / beta))) *
-                                    (1.0f / (1.0f + std::exp(-g[offset])));
-                            if (linear_beta > 0.0f) {
-                                u[offset] = linear_beta * std::tanh(u[offset] * (1.0f / linear_beta));
-                            }
-                            value = a * u[offset];
-                        }
-                        self.activation[(column + offset) * self.hidden + row] = value;
-                    }
+                    finish_up_gate(row, column, count, u, g);
                 } else {
                     float values[4];
                     const auto * input = self.quant_hidden.data() + column * self.quant_bytes_hidden;
@@ -540,33 +581,50 @@ struct ssd_cpu_prefill {
                         self.dot_down(self.hidden, values + offset, 0, self.down_data + row * self.row_bytes_down, 0,
                                 input + offset * self.quant_bytes_hidden, 0, 1);
                     }
-                    if (self.down_bias_row) {
-                        const float db = self.down_bias_row[row];
-                        for (size_t offset = 0; offset < count; ++offset) { values[offset] += db; }
-                    }
-                    if (self.has_down_scale) {
-                        const float ds = self.down_scale_val;
-                        for (size_t offset = 0; offset < count; ++offset) { values[offset] *= ds; }
-                    }
-                    for (size_t offset = 0; offset < count; ++offset) {
-                        const auto & current = columns[column + offset];
-                        if (self.activation_config.post_exp_norm) {
-                            self.post_exp_output[(column + offset) * self.latent + row] = values[offset];
-                        } else {
-                            for (int route : current.slots) {
-                                // Store each slot's separate multiplication before
-                                // the final ordered additions. Never fuse scale/sum.
-                                volatile float scaled = self.activation_config.weight_before_ffn
-                                    ? values[offset]
-                                    : values[offset] * self.weights[route];
-                                self.routed_output[static_cast<size_t>(route) * self.latent + row] = scaled;
-                            }
-                        }
-                    }
+                    finish_down(row, column, count, values);
                 }
             }
         };
-        if (use_column_block) {
+        // The chunk's rows against up to four columns a call: each weight row is decoded once for all of them, and
+        // each column's dot is the single one's bit for bit.
+        const bool rows_phase = self.down_phase ? self.rows_down != nullptr : self.rows_up != nullptr;
+        if (rows_phase) {
+            const int n_rows = end - begin;
+            float first_dots[4][row_chunk], second_dots[4][row_chunk];
+            float * first_out[4], * second_out[4];
+            for (int c = 0; c < 4; ++c) { first_out[c] = first_dots[c]; second_out[c] = second_dots[c]; }
+            for (size_t column = 0; column < columns.size(); column += 4) {
+                const size_t count = std::min<size_t>(4, columns.size() - column);
+                const void * input[4] = {};
+                for (size_t c = 0; c < count; ++c) {
+                    input[c] = self.down_phase ? self.quant_hidden.data() + (column + c) * self.quant_bytes_hidden :
+                        self.quant_input.data() + columns[column + c].token * self.quant_bytes_input;
+                }
+                if (self.down_phase) {
+                    self.rows_down(self.hidden, n_rows, self.down_data + begin * self.row_bytes_down,
+                            self.row_bytes_down, input, first_out, int(count));
+                } else {
+                    self.rows_up(self.latent, n_rows, self.up_data + begin * self.row_bytes_up,
+                            self.row_bytes_up, input, first_out, int(count));
+                    if (self.rows_gate) {
+                        self.rows_gate(self.latent, n_rows, self.gate_data + begin * self.row_bytes_gate,
+                                self.row_bytes_gate, input, second_out, int(count));
+                    }
+                }
+                for (int r = 0; r < n_rows; ++r) {
+                    float a[4], b[4];
+                    for (size_t c = 0; c < count; ++c) { a[c] = first_dots[c][r]; }
+                    if (self.down_phase) {
+                        finish_down(begin + r, column, count, a);
+                    } else if (self.rows_gate) {
+                        for (size_t c = 0; c < count; ++c) { b[c] = second_dots[c][r]; }
+                        finish_up_gate(begin + r, column, count, a, b);
+                    } else {
+                        for (size_t c = 0; c < count; ++c) { finish_ungated(begin + r, column + c, a[c]); }
+                    }
+                }
+            }
+        } else if (use_column_block) {
             const size_t block = static_cast<size_t>(self.column_block);
             for (size_t first = 0; first < columns.size(); first += block) {
                 const size_t last = std::min(columns.size(), first + block);
