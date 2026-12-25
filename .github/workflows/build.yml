@@ -1,0 +1,220 @@
+name: Build
+
+# The five packages, on GitHub's own runners: macOS Metal, Windows Vulkan and CUDA, Linux Vulkan and
+# CUDA. Every push to main that builds and checks becomes a release; a pull request or a run by hand
+# keeps its packages as artifacts of the run.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_IDLE_TIMEOUT: "0"
+  CUDA_VERSION: 12.9.1
+
+jobs:
+  macos-metal:
+    name: macOS Metal
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      # The build number is the commit count, so every job needs the history.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install Ninja
+        run: command -v ninja || brew install ninja
+      - name: Build the package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+        run: scripts/release/package-macos.sh dist
+      - name: Check the package without developer tools
+        env:
+          INFERSSD_CHECK_SKIP_PROFILE: "1"
+        run: scripts/release/check-package-macos.sh dist/inferssd-*-macos-arm64.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: macos-metal, path: dist/, if-no-files-found: error, compression-level: 0 }
+
+  linux:
+    name: Linux ${{ matrix.backend }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [vulkan, cuda]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build iproute2 libvulkan-dev spirv-headers glslc
+      - name: Take the CUDA toolkit from NVIDIA's image
+        if: matrix.backend == 'cuda'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          image=nvidia/cuda:$CUDA_VERSION-devel-ubuntu24.04
+          docker pull -q "$image"
+          id=$(docker create "$image")
+          docker cp "$id":/usr/local/cuda-12.9 "$RUNNER_TEMP/cuda"
+          docker rm "$id" >/dev/null
+          docker rmi "$image" >/dev/null
+          echo "CUDA_PATH=$RUNNER_TEMP/cuda" >> "$GITHUB_ENV"
+          echo "CUDACXX=$RUNNER_TEMP/cuda/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CMAKE_CUDA_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cuda/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+        run: bash scripts/release/package-linux.sh ${{ matrix.backend }} dist
+      - name: Check the unpacked package
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked here"
+          tar -xzf dist/inferssd-*.tar.gz -C "$RUNNER_TEMP/unpacked here"
+          cd "$RUNNER_TEMP/unpacked here"/inferssd-*
+          env -u LD_LIBRARY_PATH ./bin/inferssd --version
+          # Without NVIDIA's driver only libcuda, which the driver brings, may be missing.
+          missing=$(env -u LD_LIBRARY_PATH ldd bin/inferssd-server | grep 'not found' | grep -v libcuda.so.1 || true)
+          test -z "$missing" || { echo "$missing"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: 'linux-${{ matrix.backend }}', path: dist/, if-no-files-found: error, compression-level: 0 }
+
+  windows:
+    name: Windows ${{ matrix.backend }}
+    runs-on: windows-2022
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [vulkan, cuda]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install the Vulkan SDK
+        if: matrix.backend == 'vulkan'
+        shell: pwsh
+        run: |
+          $version = '1.4.363.0'
+          $sha256 = '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141'
+          $sdk = Join-Path $env:RUNNER_TEMP 'vulkan-sdk'
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) { throw 'Vulkan SDK checksum mismatch' }
+          $install = Start-Process -FilePath $installer -ArgumentList @('--root', "`"$sdk`"", '--accept-licenses', '--default-answer', '--confirm-command', 'install', 'copy_only=1') -PassThru -Wait -WindowStyle Hidden
+          if ($install.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$sdk\Bin\glslc.exe")) { throw 'Vulkan SDK installation failed' }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: Install the CUDA toolkit
+        if: matrix.backend == 'cuda'
+        shell: pwsh
+        run: scripts/release/install-cuda-redist.ps1 -Version $env:CUDA_VERSION -Root (Join-Path $env:RUNNER_TEMP 'cuda')
+      - name: Build the package
+        shell: cmd
+        env:
+          # C and C++ only: sccache deadlocks on Windows nvcc builds of several architectures.
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 > nul || exit /b 1
+          if defined VULKAN_SDK set "PATH=%VULKAN_SDK%\Bin;%PATH%"
+          if defined CUDA_PATH set "PATH=%CUDA_PATH%\bin;%PATH%"
+          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\release\package-windows.ps1 -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %NUMBER_OF_PROCESSORS%
+          if errorlevel 1 exit /b 1
+      - name: Check the package without developer tools
+        shell: powershell
+        run: |
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter 'inferssd-*-windows-x64-${{ matrix.backend }}.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one Windows package' }
+          & scripts/release/check-package-windows.ps1 -Archive $zip[0].FullName -Phase Relocate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-${{ matrix.backend }}
+          path: |
+            dist/*.zip
+            dist/*.json
+          if-no-files-found: error
+          compression-level: 0
+
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install the build tools and Mesa's software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libvulkan-dev spirv-headers glslc mesa-vulkan-drivers
+      - name: Build
+        run: |
+          cmake --preset linux-vulkan -B build -DGGML_NATIVE=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build --parallel "$(nproc)" --target test-backend-ops test-graph-lane \
+            test-ssd-cpu-sink test-ssd-cpu-prefill test-ssd-rows-tier
+      - name: Expert streaming tests
+        run: |
+          for t in test-graph-lane test-ssd-cpu-sink test-ssd-cpu-prefill test-ssd-rows-tier; do
+            echo "== $t"; "build/bin/$t" > "$t.log" 2>&1 || { tail -50 "$t.log"; exit 1; }; tail -1 "$t.log"
+          done
+      # The low-bit shaders on a second Vulkan driver, against the CPU's results.
+      - name: Low-bit matrix products on software Vulkan
+        env:
+          GGML_VK_VISIBLE_DEVICES: "0"
+        run: |
+          build/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT -p 'type_a=iq[234]' | tail -5
+          build/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID -p 'type_a=iq[234]' | tail -5
+        shell: bash
+
+  release:
+    name: Release
+    needs: [macos-metal, linux, windows, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { path: dist, merge-multiple: true }
+      - name: Publish the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          count=$(ls inferssd-*.tar.gz inferssd-*.zip | wc -l)
+          test "$count" = 5 || { ls; echo "expected 5 packages, have $count"; exit 1; }
+          sha256sum inferssd-*.tar.gz inferssd-*.zip > SHA256SUMS
+          tag=$(python3 -c "import glob,json; print(json.load(open(glob.glob('*macos*.json')[0]))['version'])")
+          cat > ../notes.md <<'NOTES'
+          | Machine | Package |
+          |---|---|
+          | Mac with Apple silicon (macOS 15+) | `macos-arm64.tar.gz` |
+          | Windows x64, AMD / Intel / other GPU, or no GPU | `windows-x64-vulkan.zip` |
+          | Windows x64, NVIDIA | `windows-x64-cuda.zip` |
+          | Linux x64, AMD / Intel / other GPU, or no GPU | `linux-x64-vulkan.tar.gz` |
+          | Linux x64, NVIDIA | `linux-x64-cuda.tar.gz` |
+
+          Unpack one and run `bin/inferssd serve <model.gguf>`. x64 packages need AVX2; the Linux ones need glibc 2.39 (Ubuntu 24.04) or newer.
+          NOTES
+          # Not marked latest: Simpld's released apps download from this repository's older releases.
+          gh release create "$tag" --latest=false --target "$GITHUB_SHA" --title "Simpld runtime $tag" --notes-file ../notes.md \
+            inferssd-*.tar.gz inferssd-*.zip inferssd-*.json SHA256SUMS

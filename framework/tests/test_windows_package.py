@@ -93,7 +93,7 @@ def test_portable_windows_package_cpu_features_contract():
 def test_windows_toolchain_and_packaging_enable_portable_avx2():
     toolchain = (ROOT / "engine/cmake/x64-windows-llvm.cmake").read_text(encoding="utf-8")
     assert "CMAKE_HOST_SYSTEM_NAME" in toolchain
-    for rel in ("scripts/release/package-windows.ps1", ".github/workflows/package-windows.yml"):
+    for rel in ("scripts/release/package-windows.ps1",):
         text = (ROOT / rel).read_text(encoding="utf-8")
         for flag in (
             "-DGGML_SSE42=ON",

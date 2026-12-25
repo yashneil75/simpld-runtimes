@@ -1,115 +1,52 @@
-<h1 align="center">Large MoE models, powered by your SSD</h1>
+# Simpld runtime
 
-<p align="center">
-  <a href="https://wici.ai">
-    <img src="docs/assets/wicissdinfer.png" width="600" alt="InferSSD">
-  </a>
-</p>
+Runs mixture-of-experts models larger than your RAM or VRAM by streaming their experts from SSD, with a browser chat and an OpenAI-compatible API.
 
-<p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
-  <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
-  <a href="docs/README.zh-CN.md">简体中文</a>
-</p>
-<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan)</p>
+This is a fork of [InferSSD](https://github.com/wici-ai/inferssd) by WiCi AI, which builds on [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp). It adds faster kernels for low-bit GGUF files, a prebuilt Linux package, and automatic builds. It is not published or endorsed by WiCi AI.
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API.
+## Download
 
-## Models
+Each push to `main` that builds and passes its checks becomes a [release](https://github.com/yashneil75/simpld-runtimes/releases).
 
-Tested models and their GGUF providers:
+| Machine | Package |
+|---|---|
+| Mac with Apple silicon, macOS 15 or newer | `macos-arm64.tar.gz` |
+| Windows x64 with an AMD, Intel or other GPU, or no GPU | `windows-x64-vulkan.zip` |
+| Windows x64 with an NVIDIA GPU | `windows-x64-cuda.zip` |
+| Linux x64 with an AMD, Intel or other GPU, or no GPU | `linux-x64-vulkan.tar.gz` |
+| Linux x64 with an NVIDIA GPU | `linux-x64-cuda.tar.gz` |
 
-<table>
-<thead>
-<tr><th width="290" align="left">Model</th><th width="105" align="right">Params</th><th width="105" align="right">Active</th><th width="338" align="left">GGUF providers</th></tr>
-</thead>
-<tbody>
-<tr><td>Gemma 4 E4B</td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>
-<tr><td>Inkling-2-Mini</td><td align="right">26B</td><td align="right">3.4B</td><td><a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
-<tr><td>Qwen3.6-35B-A3B</td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF">Unsloth</a></td></tr>
-<tr><td>Qwen4-35B-A3B</td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
-<tr><td>NemoChonk-Nano-Preview</td><td align="right">95B</td><td align="right">6.7B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF">ggml-org</a></td></tr>
-<tr><td>Qwen3.8-Flash-Next</td><td align="right">125B</td><td align="right">6B</td><td><a href="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF">Bartowski</a></td></tr>
-<tr><td>GLM-5.3-Flash</td><td align="right">320B</td><td align="right">18B</td><td><a href="https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF">Unsloth</a></td></tr>
-<tr><td>NemoChonk-Flash-Preview</td><td align="right">422B</td><td align="right">24B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF">ggml-org</a></td></tr>
-<tr><td>DeepSeek-V4.1-Flash-1017</td><td align="right">763B</td><td align="right">8–16B</td><td><a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF">mrfakename</a></td></tr>
-<tr><td>Muse-Spark-Open</td><td align="right">816B</td><td align="right">42B</td><td><a href="https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF">Unsloth</a></td></tr>
-<tr><td>Ergo</td><td align="right">1.1T</td><td align="right">55B</td><td><a href="https://huggingface.co/ggml-org/Ergo-GGUF">ggml-org</a></td></tr>
-</tbody>
-</table>
+The x64 packages need a CPU with AVX2, and the Linux ones glibc 2.39 (Ubuntu 24.04) or newer. The packages are not code-signed.
 
-The Qwen4 and Qwen3.8 counts exclude their n-gram embedding tables (20B and 51B parameters, respectively) and multi-token prediction heads.
-
-[Supported models](docs/models/compatibility.md) lists every supported architecture.
-
-## Performance benchmarks
-
-The [latest release](https://github.com/wici-ai/inferssd/releases/latest) lists prefill and decode speeds by model and test machine. To measure your own machine, use the [benchmark tool](scripts/bench/README.md); the [benchmark methodology](docs/benchmarks/methodology.md) defines the measurements.
-
-## Get started
-
-**Desktop app.** [WiCi Infer](https://wici.ai/wici-infer) is a free app for macOS (Apple silicon) and Windows (x64), built on InferSSD. It sets up the engine, downloads models and runs chat, with no terminal. [Download for macOS](https://appapi.wici.ai/versioning/wici-infer/redirect/macos-latest) · [Download for Windows](https://appapi.wici.ai/versioning/wici-infer/redirect/windows-latest)
-
-**Command line.** On macOS or Linux:
+Unpack one and start a model:
 
 ```sh
-curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.sh | sh
+bin/inferssd serve -m /path/to/model.gguf   # web UI and API at http://127.0.0.1:8080
+bin/inferssd cli -m /path/to/model.gguf     # chat in the terminal
 ```
 
-On Windows, in PowerShell:
+The first run measures the machine and picks its settings from that; there is nothing to tune by hand.
 
-```powershell
-irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
-```
+## What is faster
 
-On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer downloads the release's prebuilt [macOS](docs/getting-started/macos-package.md) or [Windows](docs/getting-started/windows-package.md) package, with no developer tools. The Windows package supports CUDA and Vulkan; ROCm on Windows is in progress. On Linux it builds the release from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later, a C/C++ compiler, systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. The installer works in a private environment and uses no `sudo`. Follow the printed PATH instruction if it shows one. On Linux with an NVIDIA GPU, the release's [Docker image](docs/getting-started/docker.md) runs it with no build. On FreeBSD, run `inferssd-server` directly; the `inferssd` launcher does not support it.
+<!-- results -->
 
-Then start a model:
+The changes are not tied to one machine or model:
+
+- **Vulkan, any GPU:** new matrix-vector shaders for the `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S` and `IQ4_XS` formats. They read each input block once for all the rows of a step, and take several input columns together, which speculative decoding uses.
+- **CPU, any backend:** when a prompt sends several tokens to one expert, up to four are computed per pass over its weights. The results are bit for bit those of the one-row code.
+
+CUDA and Metal have their own GPU kernels, which are InferSSD's and unchanged here; they gain only the CPU part. Those packages are compiled and start-tested by the build, but have not been benchmarked on that hardware.
+
+## Build from source
 
 ```sh
-# Chat in your terminal
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
-
-# Or start the web UI and an OpenAI-compatible API at http://127.0.0.1:8080
-inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+cmake --preset linux-vulkan    # or linux-cuda, macos-metal, windows-vulkan, windows-cuda
+cmake --build build-linux-vulkan --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
 ```
 
-`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
+The packages come from [`scripts/release`](scripts/release), run by [one workflow](.github/workflows/build.yml). [`docs`](docs/README.md) is InferSSD's documentation and describes its own releases and installers.
 
-To load a [model](#models) with `-m`, download all shards of one quantization to the same folder and pass the first shard. For ISTA-DASLab's Qwen4 and DeepSeek builds, follow the provider's instructions to link or copy the shared embedding file under the final shard name (`-00002-of-00002.gguf` for Qwen4, `-00006-of-00006.gguf` for DeepSeek).
+## License
 
-For example, to run Unsloth's DeepSeek UD-IQ1_S:
-
-```sh
-hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek
-inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf
-```
-
-With `serve`, open `http://127.0.0.1:8080` in your browser, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Add `--host 0.0.0.0` to reach it from other devices on your network; the API has no authentication, so anyone who can reach the port can use it.
-
-The first `-hf` run downloads the model files to `~/.local/share/inferssd/models` (`%LOCALAPPDATA%\inferssd\models` on Windows) and measures your machine. Use `--model-dir /path/on/ssd` to choose the drive. There is no memory setting to choose: InferSSD uses the memory available. Stop with **Ctrl+C**, or `/exit` in chat.
-
-See the [quick start](docs/getting-started/quickstart.md#one-command-installation) for upgrades and uninstalling.
-
-## Further reading
-
-- [Documentation index](docs/README.md)
-- [How it works](docs/architecture/overview.md)
-- [Benchmark methodology & archives](docs/benchmarks/methodology.md)
-- [Quick start](docs/getting-started/quickstart.md)
-- [Supported models](docs/models/compatibility.md)
-- [Versions and engine resources](docs/reference/engine-resources.md)
-
-## Contributing
-
-Contributions are welcome, including hardware results and improvements to expert I/O, caching, and batching. See the [engineering and contribution guide](AGENTS.md).
-
-## Acknowledgments and license
-
-Built on [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), with thanks to their contributors and the model-adaptation community.
-
-InferSSD is licensed under [Apache-2.0](LICENSE); bundled llama.cpp/ggml and other third-party components keep their original licenses and notices; see [NOTICE](NOTICE). Model weights remain subject to their publishers' licenses.
+[Apache-2.0](LICENSE), as InferSSD. Bundled llama.cpp, ggml and other components keep their own licenses; see [NOTICE](NOTICE). Model weights are under their publishers' licenses.

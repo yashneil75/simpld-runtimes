@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+if not (ROOT / ".github/workflows/release.yml").is_file():
+    pytest.skip("checks InferSSD's own release workflows", allow_module_level=True)
 spec = importlib.util.spec_from_file_location(
     "prepare_release_assets", ROOT / "scripts/release/prepare-release-assets.py"
 )

@@ -291,6 +291,16 @@ Local Assistant artwork
 The embedded Local Assistant uses the WiCi AI Infer brand mark and wordmark
 (https://wici.ai/images/infer/logo-lockup-white.svg). Copyright 2026 WiCi AI.
 
+Simpld runtime modifications
+----------------------------
+
+This distribution is InferSSD (https://github.com/wici-ai/inferssd) at revision
+27a3cceb with changes by the Simpld runtime contributors, under the same
+Apache License, Version 2.0. The Git history records each changed file. In
+summary: the Vulkan shaders for the IQ2, IQ3 and IQ4 formats, the CPU prefill of
+several rows at a time, a Linux package, and the build workflow. It is not published or
+endorsed by WiCi AI.
+
 External runtime dependencies
 -----------------------------
 
