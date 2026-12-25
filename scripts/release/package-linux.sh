@@ -42,10 +42,11 @@ if [ "$backend" = cuda ]; then
     cuda=${CUDA_PATH:-/usr/local/cuda}
     [ -x "$cuda/bin/nvcc" ] || die "no CUDA toolkit in $cuda"
     # The build machine has no GPU driver: link against the toolkit's stub, which ships as libcuda.so
-    # under the name libcuda.so.1 the libraries load.
+    # under the name libcuda.so.1 the libraries load. The CUDA library names the runtime and cuBLAS, which the
+    # linker of each program looks for too; the toolkit may be outside its default places.
     mkdir "$stage/driver"
     ln -s "$cuda/lib64/stubs/libcuda.so" "$stage/driver/libcuda.so.1"
-    linker="$linker -Wl,-rpath-link,$stage/driver"
+    linker="$linker -Wl,-rpath-link,$stage/driver:$cuda/lib64"
     [ -z "${CUDA_ARCHITECTURES:-}" ] || configure+=("-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES")
     targets+=(inferssd-memprobe)
 fi
