@@ -1,8 +1,8 @@
 name: Build
 
 # The five packages, on GitHub's own runners: macOS Metal, Windows Vulkan and CUDA, Linux Vulkan and
-# CUDA. Every push to main that builds and checks becomes a release; a pull request or a run by hand
-# keeps its packages as artifacts of the run.
+# CUDA. Every run on main whose builds and checks pass becomes a release; a pull request or another
+# branch keeps its packages as artifacts of the run.
 on:
   push:
     branches: [main]
@@ -187,7 +187,7 @@ jobs:
   release:
     name: Release
     needs: [macos-metal, linux, windows, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
