@@ -7326,6 +7326,8 @@ extern "C" void ssd_cpu_sink_serve_slots(struct ssd_cpu_sink * sink, void (*let_
         layer_format[size_t(i)] = size_t(std::max(0, layout.layers[i].format));
     }
     sink->slot_policy.init(size_t(std::max(0, layout.n_layers)), format_bytes, layer_format);
+    const auto * map_cache = sink->configuration.settings.integer("vram.map_cache");
+    sink->slot_policy.always = map_cache && *map_cache == 2;
     sink->slot_token = 0;
     sink->slot_last_ntokens = 0;
     const bool had_payload_align = sink->payload_align_zero;

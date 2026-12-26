@@ -70,6 +70,26 @@ struct llama_ssd_slot_map {
     ssd_cpu_sink_slots slots = {};
     ggml_backend_buffer_t buffer = nullptr; // null: the layer's experts stay on the CPU path
     const ssd_expert_format * format = nullptr;
+    int max_tokens = 0; // the largest ubatch the GPU computes in slots of this format, 0 for none (probe)
+
+    // Asks the device, which may compute some weight types only packed, or only a few tokens at once from slots.
+    void probe(ggml_backend_dev_t device) {
+        const auto supports = [&](int64_t ntokens) {
+            ggml_init_params params = { 16 * ggml_tensor_overhead(), nullptr, true };
+            const std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+            for (const auto & f : format->role) {
+                if (!f.bytes) { continue; }
+                ggml_tensor * as = ggml_new_tensor_3d(ctx.get(), ggml_type(f.type), f.columns, f.rows, 8);
+                as->nb[2] = GGML_PAD(as->nb[2], SSD_EXPERT_READ_UNIT) + SSD_EXPERT_READ_UNIT;
+                as->nb[3] = as->nb[2] * uint64_t(as->ne[2]);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, ntokens);
+                ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, f.columns, 2, ntokens);
+                if (!ggml_backend_dev_supports_op(device, ggml_mul_mat_id(ctx.get(), as, x, ids))) { return false; }
+            }
+            return true;
+        };
+        max_tokens = supports(512) ? std::numeric_limits<int>::max() : supports(8) ? 8 : supports(1) ? 1 : 0;
+    }
 
     bool holds(const ssd_cpu_sink_slots & now) const {
         return slots.base == now.base && slots.count == now.count && slots.generation == now.generation;
@@ -77,7 +97,7 @@ struct llama_ssd_slot_map {
     // Whether a ubatch of `routes` routes (`ntokens` rows) to the layer's `experts` should run in mapped slots.
     bool takes(int64_t routes, int64_t experts, int ntokens = 1) const {
         const bool preferred = ntokens > 1 ? slots.prefer_mapped_multi : slots.prefer_mapped;
-        return buffer && preferred && std::min(routes, experts) <= slots.count;
+        return buffer && preferred && ntokens <= max_tokens && std::min(routes, experts) <= slots.count;
     }
     // One role's matrices, a slot each.
     ggml_tensor * tensor(ggml_context * ctx, int role) const {
@@ -197,18 +217,24 @@ struct llama_ssd_cpu_sink_runtime {
         cache_max_per_layer = int(std::min<int64_t>(experts.experts, 896));
         for (int i = 0; i < experts.n_layers; ++i) { layer_priority.push_back(experts.layers[i].id); }
         // A GPU that keeps experts in no tier of its own (vram.budget 0 leaves them to the CPU) but maps host memory
-        // computes decode's in the RAM cache.
-        if (device && vram_budget && services.gpu && !services.gpu->residency && ssd::gpu::shares_host_memory(device)) {
-            ggml_backend_dev_props props = {};
-            ggml_backend_dev_get_props(device, &props);
-            if (props.caps.buffer_from_host_ptr) { slot_device = device; }
+        // computes decode's in the RAM cache: always where its backend maps model files (Metal), else as vram.map_cache
+        // asks. An integrated Vulkan GPU computes experts faster than the CPU, but its driver takes longer over each
+        // submission the more memory is mapped, and the CPU path computes while reads are still on their way.
+        if (device && vram_budget && services.gpu && !services.gpu->residency && ssd::gpu::maps_host_slots(device) &&
+                (ssd::gpu::maps_model_files(device) || *settings.integer("vram.map_cache") != 0)) {
+            slot_device = device;
         }
         if (slot_device) {
             slot_maps.resize(size_t(experts.n_layers));
             for (int i = 0; i < experts.n_layers; ++i) {
                 slot_maps[size_t(i)].format = &experts.formats[experts.layers[i].format];
+                slot_maps[size_t(i)].probe(slot_device);
                 slot_maps[size_t(i)].slots.prefer_mapped = true;
                 slot_maps[size_t(i)].slots.prefer_mapped_multi = true;
+            }
+            if (std::none_of(slot_maps.begin(), slot_maps.end(), [](const auto & m) { return m.max_tokens > 0; })) {
+                slot_maps.clear();
+                slot_device = nullptr;
             }
         }
     }
@@ -377,6 +403,7 @@ struct llama_ssd_cpu_sink_runtime {
                 continue;
             }
             map.slots = now[i];
+            if (!map.max_tokens) { continue; }
             if (now[i].count <= 0 || now[i].stride == 0) { continue; }
             if (uint64_t(now[i].stride) > std::numeric_limits<size_t>::max() / uint64_t(now[i].count)) { continue; }
             const size_t bytes = size_t(now[i].stride) * size_t(now[i].count);

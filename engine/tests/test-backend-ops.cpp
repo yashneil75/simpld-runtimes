@@ -4971,6 +4971,51 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// Experts that lie further apart than their size, as in the slots of a cache: page multiples, so mostly no multiple of
+// a block.
+struct test_mul_mat_id_slots : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",slots=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * as = out->src[0];
+        as->nb[2] = GGML_PAD(as->nb[2], 4096) + 4096;
+        as->nb[3] = as->nb[2] * as->ne[2];
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(std::random_device{}());
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (std::strcmp(t->name, "as") == 0) {
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                std::vector<float> values(t->ne[0] * t->ne[1]);
+                const std::vector<float> imatrix(t->ne[0], 1.0f);
+                for (int64_t i = 0; i < t->ne[2]; ++i) {
+                    for (float & v : values) { v = uniform(rng); }
+                    ggml_quantize_chunk(t->type, values.data(), bytes.data() + i * t->nb[2], 0, t->ne[1], t->ne[0], imatrix.data());
+                }
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            } else if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) { continue; }
+                std::vector<int32_t> ids(t->ne[0]);
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    for (size_t i = 0; i < ids.size(); ++i) { ids[i] = int32_t(i); }
+                    std::shuffle(ids.begin(), ids.end(), rng);
+                    ggml_backend_tensor_set(t, ids.data(), r * t->nb[1], ids.size() * sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_mul_mat_id_nvfp4_high_scale : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
 
@@ -10800,6 +10845,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 64, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id_nvfp4_high_scale(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 64, 2048));
 
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
+            GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4}) {
+        for (int n : {1, 4, 17}) {
+            test_cases.emplace_back(new test_mul_mat_id_slots(type_a, GGML_TYPE_F32, 7, 3, true,  512, n, 256));
+            test_cases.emplace_back(new test_mul_mat_id_slots(type_a, GGML_TYPE_F32, 7, 3, false, 256, n, 768));
+        }
+    }
+
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32 /*, GGML_TYPE_F16 */}) {
             for (int n_mats : {4, 8}) {
@@ -11910,6 +11963,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false,  512, bs, 2048));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, true,  2048, bs,  512));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, true,  4096, bs,  768));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false,  768, bs, 4096));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 12288, bs, 2048, {1, 1}, {1, 1}));
         }
     }

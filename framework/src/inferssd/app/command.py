@@ -58,8 +58,8 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             "--draft-model",
             metavar="PATH|off",
             help=(
-                "external paired draft GGUF (DSpark / DFlash2 / DFlash), "
-                "or 'off' to disable automatic drafting"
+                "draft with this GGUF: an MTP head (mtp-*.gguf, *-MTP-*.gguf) or a paired "
+                "drafter (DSpark / DFlash2 / DFlash); 'off' disables automatic drafting"
             ),
         )
         parser.add_argument("--revision", default="main", help="Hugging Face revision")

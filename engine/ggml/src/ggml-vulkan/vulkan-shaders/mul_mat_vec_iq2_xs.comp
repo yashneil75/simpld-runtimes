@@ -26,9 +26,16 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint hw = ibi * 37 + 1; // 74-byte blocks
+        const uint hw = a_base_hw + ibi * 37 + 1; // 74-byte blocks
         const uint qs2 = a_words_load4(hw + 2 * itid);
-        const float db = float(data_a[ibi].d) * (0.125 + 0.25 * float((uint(data_a[ibi].scales[ib32]) >> nibble_shift) & 0xF));
+#ifdef A_BLOCKS_BY_WORDS
+        const float d = unpackHalf2x16(a_words_load2(hw - 1)).x;
+        const uint scales = a_words_load1(hw + QUANT_K / 8, ib32);
+#else
+        const float d = float(data_a[ibi].d);
+        const uint scales = uint(data_a[ibi].scales[ib32]);
+#endif
+        const float db = d * (0.125 + 0.25 * float((scales >> nibble_shift) & 0xF));
 
         FLOAT_TYPE sum[NUM_COLS];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {

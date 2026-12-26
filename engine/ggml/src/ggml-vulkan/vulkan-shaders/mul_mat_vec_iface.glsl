@@ -33,6 +33,22 @@ uvec2 a_words_load8(const uint hw) {
     const uvec3 v = uvec3(data_a_words[w], data_a_words[w + 1], data_a_words[w + 2]);
     return (hw & 1) == 0 ? v.xy : ((v.xy >> 16) | (v.yz << 16));
 }
+// The 16 bits at the 16-bit offset hw, and the byte at `byte` from it
+uint a_words_load2(const uint hw) {
+    return (data_a_words[hw >> 1] >> (16 * (hw & 1))) & 0xFFFF;
+}
+uint a_words_load1(const uint hw, const uint byte) {
+    return (a_words_load2(hw + byte / 2) >> (8 * (byte & 1))) & 0xFF;
+}
+#if defined(MUL_MAT_ID)
+// Where the invocation's expert starts, in 16 bits (get_offsets). Experts may lie further apart than their size, and at
+// distances that are no multiple of a block's: those in the slots of a cache do. So with experts a block is read by
+// words alone, from a_base_hw, and its index counts from the expert's first.
+uint a_base_hw = 0;
+#define A_BLOCKS_BY_WORDS
+#else
+const uint a_base_hw = 0;
+#endif
 #endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};

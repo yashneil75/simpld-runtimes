@@ -1403,6 +1403,7 @@ struct vk_mat_vec_id_push_constants {
     uint32_t ne11;
     uint32_t expert_i1;
     uint32_t nbi1;
+    uint32_t batch_stride_a_hw;
 };
 
 struct vk_flash_attn_push_constants {
@@ -9214,6 +9215,30 @@ static bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
         (tensor->ne[3] == 1 || tensor->nb[3] == tensor->nb[2]*tensor->ne[2]);
 }
 
+// Whether a layer's experts, whole each, lie further apart than their size (the slots of a cache).
+static bool ggml_vk_experts_strided(const ggml_tensor * as) {
+    return as->ne[2] > 1 && as->nb[2] != as->nb[1] * as->ne[1];
+}
+
+// The matvec shaders that read an expert's blocks as words, from any 16-bit offset (A_BLOCKS_BY_WORDS). The others
+// count whole blocks from the first expert's first.
+static bool ggml_vk_matvec_reads_words(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to) {
 
     // Choose "contiguous copy" shader if src/dst are contiguous
@@ -10632,7 +10657,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type) &&
+        src0->nb[2] % ggml_type_size(src0->type) == 0;
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -10800,13 +10826,17 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1;
     }
 
+    // Between experts, in values. A shader that reads words takes the distance in 16 bits instead.
+    const uint32_t batch_stride_a = x_non_contig ? (uint32_t)(ne00 * ne01) :
+        (uint32_t)(src0->nb[2] / ggml_type_size(src0->type) * ggml_blck_size(src0->type));
+
     // Loop over the batch dimension
     for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
-            (uint32_t)(ne00 * ne01), stride_batch_y, (uint32_t)(ne20 * ne21),
+            batch_stride_a, stride_batch_y, (uint32_t)(ne20 * ne21),
             fusion_flags,
-            (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
+            (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1, (uint32_t)(src0->nb[2] / 2)
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
             {
@@ -19019,6 +19049,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         // If there's not enough shared memory for row_ids and the result tile, fallback to CPU
                         return false;
                     }
+                    // Only the matvec shaders take experts that lie apart
+                    if (ggml_vk_experts_strided(op->src[0]) && (op->src[2]->ne[1] > 8 ||
+                            !ggml_vk_dim01_contiguous(op->src[0]) || op->src[0]->nb[2] % 4 != 0 ||
+                            (!ggml_vk_matvec_reads_words(src0_type) && op->src[0]->nb[2] % ggml_type_size(src0_type) != 0))) {
+                        return false;
+                    }
                 }
                 switch (src0_type) {
                     case GGML_TYPE_F32:
@@ -21724,6 +21760,13 @@ static void ggml_backend_vk_test_get_sync_staging_stats(
     if (transfer_cmds) { *transfer_cmds = ctx->transfer_cmd_pool.cmd_buffers.size(); }
 }
 
+// Whether the device shares the host's memory and computes in host memory imported as a buffer, whatever put it there.
+static bool ggml_backend_vk_ssd_dev_maps_host_slots(ggml_backend_dev_t dev) {
+    auto * ctx = static_cast<ggml_backend_vk_device_context *>(dev->context);
+    const vk_device device = ggml_vk_get_device(ctx->device);
+    return device->uma && device->external_memory_host;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -21746,6 +21789,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return (void *) ggml_backend_vk_buft_is_host_accessible;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_maps_host_slots") == 0) {
+        return (void *) ggml_backend_vk_ssd_dev_maps_host_slots;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
         return (void *) ggml_backend_vk_ssd_dev_provider_v1;

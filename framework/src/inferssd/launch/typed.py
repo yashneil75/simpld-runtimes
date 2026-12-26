@@ -43,7 +43,7 @@ from inferssd.strategy.inputs import (
     model_facts_from,
     runtime_facts_from,
 )
-from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
+from inferssd.strategy.launch import DRAFT_MAX, DraftCandidate, DraftHead, Planned, plan
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
 # with the model.
@@ -122,19 +122,26 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
 
 
 def head_model(name: str) -> str:
-    """The model an MTP head file names (mtp-Qwen3.8-Flash-Next-Q8_0.gguf: qwen3.8-flash-next)."""
-    stem = name.lower()[len("mtp-") : -len(".gguf")]
+    """The model an MTP head file names, "" for none.
+
+    mtp-Qwen3.8-Flash-Next-Q8_0.gguf and Qwen3.8-Flash-Next-MTP-Q8_0.gguf: qwen3.8-flash-next.
+    """
+    stem = name.lower()[: -len(".gguf")]
+    if not stem.startswith("mtp-"):
+        model, _, quantization = stem.rpartition("-mtp-")
+        return model if quantization else ""
+    stem = stem[len("mtp-") :]
     return stem.split("-shared-")[0] if "-shared-" in stem else stem.rsplit("-", 1)[0]
 
 
 def draft_head(s: State, model: str, os_path: ModuleType) -> Optional[str]:
     """The MTP head published with MODEL that a launch drafts with, None for none.
 
-    A head file (mtp-*.gguf) lies beside the model's files, in the directory above
-    them (a repository with a directory a quantization), or in an MTP directory of
-    either, and names the model (head_model begins the model's file name). A head
-    that borrows the model's embedding and output (shared-) is taken first, then
-    the smallest, whose draft steps read the least.
+    A head file (mtp-*.gguf, or *-MTP-*.gguf of at most a quarter of the model's size) lies
+    beside the model's files, in the directory above them (a repository with a directory a
+    quantization), or in an MTP directory of either, and names the model (head_model begins the
+    model's file name). A head that borrows the model's embedding and output (shared-) is taken
+    first, then the smallest, whose draft steps read the least.
     """
     here = os_path.dirname(model)
     above = os_path.dirname(here)
@@ -144,9 +151,16 @@ def draft_head(s: State, model: str, os_path: ModuleType) -> Optional[str]:
         (here, os_path.join(here, "MTP"), above, os_path.join(above, "MTP"))
     ):
         for head, size in cast(list[list[object]], s.value("draft_heads", directory)):
-            named = head_model(os_path.basename(cast(str, head)))
-            if named and name.startswith(named + "-"):
-                found[cast(str, head)] = cast(int, size)
+            file = os_path.basename(cast(str, head)).lower()
+            named = head_model(file)
+            if file == name or not named or not name.startswith(named + "-"):
+                continue
+            # Model-MTP-Quant.gguf can also be the whole model with its head: a head is far smaller.
+            if not file.startswith("mtp-") and (
+                "-of-" in file or 4 * cast(int, size) > cast(int, s.value("model_bytes", model))
+            ):
+                continue
+            found[cast(str, head)] = cast(int, size)
     if not found:
         return None
     return min(found, key=lambda h: ("shared-" not in os_path.basename(h).lower(), found[h], h))
@@ -636,6 +650,8 @@ def _resolve(
         mmproj = s.text("resolved_path", spec.mmproj)
         if not s.value("is_file", mmproj):
             raise ValueError("missing mmproj GGUF file: " + mmproj)
+    # the MTP head --draft-model names: its launch drafts with it, whatever the strategy measures
+    chosen_head: Optional[str] = None
     if spec.draft_model is not None:
         if spec.draft_model.lower() == "off":
             draft_override: tuple[str, ...] = ("--spec-type", "none")
@@ -644,6 +660,13 @@ def _resolve(
             if not s.value("is_file", explicit_draft):
                 raise ValueError("missing draft GGUF file: " + explicit_draft)
             draft_override = ("--spec-draft-model", explicit_draft)
+            if head_model(os_path.basename(explicit_draft)):
+                chosen_head = explicit_draft
+                if not any(x.split("=", 1)[0] == "--spec-type" for x in s.inputs.extra):
+                    draft_override = ("--spec-type", "draft-mtp") + draft_override
+                # the engine's own default is for cheaper drafters; an option of the user's wins
+                if "LLAMA_ARG_SPEC_DRAFT_N_MAX" not in s.env:
+                    draft_override += ("--spec-draft-n-max", str(DRAFT_MAX))
         s.inputs = replace(s.inputs, extra=draft_override + s.inputs.extra)
     resources = spec.resources
     if resources is not None and resources.platform not in (None, platform):
@@ -786,6 +809,8 @@ def _resolve(
         # An external MTP draft head's routed experts are read as the model's are.
         head = planned.draft_head if planned is not None else None
         is_expert_source = planned.draft_is_expert_source if planned is not None else False
+        if chosen_head is not None and facts.architecture in DRAFT_ARCHITECTURES:
+            head, is_expert_source = chosen_head, True
         sources = cast(tuple[str, ...], value.at("expert.source").value)
         if experts and head and is_expert_source and head not in sources:
             source = value.at("expert.source")

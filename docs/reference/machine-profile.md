@@ -112,8 +112,8 @@ memory, the available memory) to choose:
   The engine can use smaller passes when the graph does not fit.
 - a host margin of 4096 MiB (`host.headroom_mib`) on Linux when the sole usable
   CUDA or ROCm GPU is profiled and shares host memory.
-- for a model published with an MTP draft head (an `mtp-*.gguf` file beside the model's
-  files), whether to load it. The server measures the launch's decode steps with the head
+- for a model published with an MTP draft head (an `mtp-*.gguf` or `*-MTP-*.gguf` file
+  beside the model's files), whether to load it. The server measures the launch's decode steps with the head
   once (`--ssd-decode-probe`, about as long as loading the model): the dense time of a step
   of one to four rows and of a draft. Drafts save only the dense work the rows of a step
   share: each accepted token still pays its own routed experts, which the

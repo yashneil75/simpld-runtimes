@@ -31,6 +31,7 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint expert_i1;
     uint nbi1;
+    uint batch_stride_a_hw; // between experts, in 16 bits
 #else
     uint base_work_group_y;
     uint ne02;
@@ -65,10 +66,15 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
     }
 #else
     expert_id = data_ids[expert_i0 + p.expert_i1 * p.nbi1];
+#ifdef A_BLOCKS_BY_WORDS
+    a_base_hw = expert_id * p.batch_stride_a_hw;
+#endif
 #endif
 
     a_offset =
-#ifdef MUL_MAT_ID
+#if defined(A_BLOCKS_BY_WORDS)
+            0;
+#elif defined(MUL_MAT_ID)
             expert_id * (p.batch_stride_a / QUANT_K);
 #else
             p.a_offset + batch_idx_a * (p.batch_stride_a / QUANT_K);

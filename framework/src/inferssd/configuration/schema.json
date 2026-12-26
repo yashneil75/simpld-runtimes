@@ -184,6 +184,19 @@
             "maximum": 4294967295,
             "default": 0
         },
+        "vram.map_cache": {
+            "description": "Integrated Vulkan GPUs compute decode's experts in the RAM cache: 0 never, 1 where measured faster, 2 always",
+            "kind": "integer",
+            "unit": "mode",
+            "producer": "plan",
+            "scope": "all",
+            "cli": "--ssd-vram-map-cache",
+            "default_literal": "0",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2,
+            "default": 0
+        },
         "vram.reserve_mib": {
             "description": "VRAM in MiB that prefill and decode leave free for other processes",
             "kind": "integer",

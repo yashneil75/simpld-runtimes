@@ -1,5 +1,6 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+#define A_WORDS
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -27,9 +28,24 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef A_BLOCKS_BY_WORDS
+        // scale and minimum, their factors, (Q5_K) the codes' high bits, codes
+#if defined(DATA_A_Q5_K)
+        const uint w = a_base_hw / 2 + ibi * 44;
+        const uint w_qs = w + 12;
+#else
+        const uint w = a_base_hw / 2 + ibi * 36;
+        const uint w_qs = w + 4;
+#endif
+        const uvec4 head = uvec4(data_a_words[w], data_a_words[w + 1], data_a_words[w + 2], data_a_words[w + 3]);
+        const vec2 dm = unpackHalf2x16(head.x);
+        const uvec3 sc = head.yzw;
+        const uvec2 qs = uvec2(data_a_words[w_qs + 8 * g + o], data_a_words[w_qs + 8 * g + o + 1]);
+#else
         const vec2 dm = vec2(data_a_packed32[ibi].dm);
         const uvec3 sc = uvec3(data_a_packed32[ibi].scales[0], data_a_packed32[ibi].scales[1], data_a_packed32[ibi].scales[2]);
         const uvec2 qs = uvec2(data_a_packed32[ibi].qs[8 * g + o], data_a_packed32[ibi].qs[8 * g + o + 1]);
+#endif
 
         // 6-bit scales and minimums of the group's two runs of 32 values
         const uint sh = 16 * (g & 1);
@@ -45,7 +61,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         uvec2 lo = qs & 0x0F0F0F0F;
         uvec2 hi = (qs >> 4) & 0x0F0F0F0F;
 #if defined(DATA_A_Q5_K)
+#ifdef A_BLOCKS_BY_WORDS
+        const uvec2 qh = uvec2(data_a_words[w + 4 + o], data_a_words[w + 5 + o]) >> (2 * g);
+#else
         const uvec2 qh = uvec2(data_a_packed32[ibi].qh[o], data_a_packed32[ibi].qh[o + 1]) >> (2 * g);
+#endif
         lo |= (qh & 0x01010101) << 4;
         hi |= (qh & 0x02020202) << 3;
 #endif

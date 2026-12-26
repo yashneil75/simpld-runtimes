@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -31,7 +32,7 @@ class RecordedArtifacts:
         if name == "is_executable":
             return Reply(os.access(args[0], os.X_OK))
         if name == "draft_heads":
-            # [path, bytes] of the MTP head files (mtp-*.gguf) in the directory ARGS[0]
+            # [path, bytes] of the MTP heads (mtp-*.gguf, *-mtp-*.gguf) in the directory ARGS[0]
             directory = Path(args[0])
             if not directory.is_dir():
                 return Reply([])
@@ -39,9 +40,22 @@ class RecordedArtifacts:
                 sorted(
                     [str(path), path.stat().st_size]
                     for path in directory.iterdir()
-                    if path.name.lower().startswith("mtp-")
+                    if re.match(r"(.+-)?mtp-", path.name.lower())
                     and path.name.lower().endswith(".gguf")
                     and path.is_file()
+                )
+            )
+        if name == "model_bytes":
+            # the size of the model file ARGS[0], with its other shards
+            file = Path(args[0])
+            split = re.fullmatch(r"(.+-)\d{5}(-of-\d{5}\.gguf)", file.name)
+            if not split:
+                return Reply(file.stat().st_size)
+            return Reply(
+                sum(
+                    other.stat().st_size
+                    for other in file.parent.iterdir()
+                    if other.name.startswith(split[1]) and other.name.endswith(split[2])
                 )
             )
         if name == "paired_drafts":

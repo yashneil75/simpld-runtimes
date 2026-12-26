@@ -1,6 +1,7 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+#define A_WORDS
 #include "mul_mat_vec_base.glsl"
 #include "iq_sign.glsl"
 
@@ -23,11 +24,20 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef A_BLOCKS_BY_WORDS
+            const uint hw = a_base_hw + ibi * 55 + 1; // 110-byte blocks: codes, their high bits, signs, scales
+            const uint scale = (a_words_load1(hw + 52, ib32 / 2) >> (4 * (ib32 & 1))) & 0xF;
+            const float db = unpackHalf2x16(a_words_load2(hw - 1)).x * float(1 + 2 * scale);
+            const uint qh = a_words_load1(hw + 32, ib32) >> (2*l);
+            const uint qs = a_words_load2(hw + 4 * ib32 + l);
+            const uint sign = a_words_load1(hw + 36, 4 * ib32 + l);
+#else
             const uint scale = (uint(data_a[ibi].scales[ib32 / 2]) >> (4 * (ib32 & 1))) & 0xF;
             const float db = float(data_a[ibi].d) * float(1 + 2 * scale);
             const uint qh = uint(data_a[ibi].qh[ib32]) >> (2*l);
             const uint qs = uint(data_a_packed16[ibi].qs[4 * ib32 + l]);
             const uint sign = uint(data_a[ibi].signs[4 * ib32 + l]);
+#endif
             const vec4 v0 = iq_apply_sign4(iq3s_grid[(qs & 0xFF) | ((qh & 1) << 8)], sign);
             const vec4 v1 = iq_apply_sign4(iq3s_grid[(qs >> 8) | ((qh & 2) << 7)], sign >> 4);
 

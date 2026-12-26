@@ -832,6 +832,17 @@ static void mapped_decode_policy_contract() {
         }
         check(!cached.decide(1, 1, 15ULL << 30) && cached.mapped_count(1) == N && cached.any_mapped_active(),
             "deferred initial eval must immediately keep cache-friendly workload mapped");
+
+        // (d) vram.map_cache = 2: the workload of (b), which measurements put on the CPU, stays mapped.
+        mapped_decode_policy forced;
+        forced.init(N, { 10e6 }, std::vector<size_t>(N, 0));
+        forced.always = true;
+        check(!forced.should_defer_initial(32ULL << 30, 100, 1000), "a forced mapping has no CPU measurement first");
+        for (size_t i = 0; i < N; ++i) {
+            forced.observe_layer(i, 1, 8, 8, true, 3120.0, 3000.0, 1150.0, 45.0, 3120.0, 3000.0, true, false);
+        }
+        check(!forced.decide(1, 1, 32ULL << 30) && forced.prefer_mapped(0, 1) && forced.any_mapped() &&
+            forced.layer_mapped_active(N - 1), "a forced mapping outlives measurements against it");
     }
 }
 

@@ -15,6 +15,7 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | `prefill.lookahead` | integer / boolean | `1` | plan | all |  |
 | `vram.budget` | budget / bytes | `auto` | plan | all |  |
 | `vram.max_slots` | integer / slots | `0` | plan | all | CUDA, ROCm, Vulkan |
+| `vram.map_cache` | integer / mode | `0` | plan | all |  |
 | `vram.reserve_mib` | integer / MiB | `0` | launch | all | CUDA, ROCm, Vulkan |
 | `host.headroom_mib` | integer / MiB | `512` | plan | all |  |
 | `host.budget_mib` | integer / MiB | `0` | plan | darwin, windows |  |
@@ -46,7 +47,8 @@ the RAM cache takes the envelope). Auto enables no resident VRAM tier where no
 CUDA, ROCm, or discrete Vulkan backend runs. On unified-memory Vulkan and Metal GPUs,
 the [GPU lane](../architecture/overview.md#the-gpu-lane) can run heavy prompt experts
 and supported decode batches from host memory, and Metal computes decode's experts
-[in the RAM cache](../architecture/overview.md#decode-in-the-ram-cache). Neither holds a
+[in the RAM cache](../architecture/overview.md#decode-in-the-ram-cache); unified-memory
+Vulkan does too with `vram.map_cache` set (below). Neither holds a
 resident expert cache across layers. A nonzero budget or `auto` enables them, and
 `vram.budget = 0` keeps expert compute on the CPU. Without a GPU tier or lane, the CPU sink computes
 every routed expert and an explicit nonzero budget is an error.
@@ -60,6 +62,16 @@ gives its last block back. `vram.max_slots` is the most expert slots the tier
 holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
+
+`vram.map_cache` lets an integrated Vulkan GPU compute decode's experts in the RAM cache,
+without copying them. `0`, the default, leaves them to the CPU. `1` measures both ways as
+the session runs and keeps, for each layer, the faster one. `2` always uses the GPU. It is
+off by default because the GPU can only start once a layer's missing experts are read,
+while the CPU computes the others meanwhile, and the measuring itself costs the first
+prompts some speed. It needs a driver that imports host memory
+(`VK_EXT_external_memory_host`); layers in a format the GPU cannot read in place stay on
+the CPU. Metal does this without the setting, and a discrete GPU keeps its cached experts
+in its own memory instead.
 
 On a discrete GPU with growable host buffers, context fitting admits a larger logical
 window using available host RAM even when `kv.spill_directory` is empty: the cache starts

@@ -1,6 +1,7 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+#define A_WORDS
 #include "mul_mat_vec_base.glsl"
 #include "iq_sign.glsl"
 #include "iq2_grid_packed.glsl"
@@ -25,10 +26,21 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const float db = float(data_a[ibi].d) * (0.125 + 0.25 * float((uint(data_a[ibi].scales[ib32]) >> nibble_shift) & 0xF));
+#ifdef A_BLOCKS_BY_WORDS
+        const uint hw = a_base_hw + ibi * 41 + 1; // 82-byte blocks
+        const float d = unpackHalf2x16(a_words_load2(hw - 1)).x;
+        const uint scales = a_words_load1(hw + QUANT_K / 8 + 4, ib32);
+        const uint qh = a_words_load1(hw + QUANT_K / 8, ib32) >> nibble_shift;
+        const uint qs = a_words_load2(hw + itid);
+        const uint signs = a_words_load2(hw + QUANT_K / 16 + itid);
+#else
+        const float d = float(data_a[ibi].d);
+        const uint scales = uint(data_a[ibi].scales[ib32]);
         const uint qh = uint(data_a[ibi].qh[ib32]) >> nibble_shift;
         const uint qs = uint(data_a_packed16[ibi].qs[itid]);
         const uint signs = uint(data_a_packed16[ibi].qs[QUANT_K / 16 + itid]);
+#endif
+        const float db = d * (0.125 + 0.25 * float((scales >> nibble_shift) & 0xF));
 
         FLOAT_TYPE sum[NUM_COLS];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {

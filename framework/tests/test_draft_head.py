@@ -59,6 +59,24 @@ def touch(path, size=4):
 def test_a_head_names_its_model():
     assert head_model("mtp-Qwen3.8-Flash-Next-Q4_0.gguf") == "qwen3.8-flash-next"
     assert head_model("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf") == "qwen3.8-flash-next"
+    assert head_model("Qwen3.8-Flash-Next-MTP-Q8_0.gguf") == "qwen3.8-flash-next"
+    assert head_model("Qwen3.8-Flash-Next-Q8_0.gguf") == ""
+
+
+def test_a_head_named_after_its_model(tmp_path):
+    model = touch(tmp_path / "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf", 100)
+    head = touch(tmp_path / "MTP" / "NemoChonk-Nano-95B-A7B-Preview-MTP-Q8_0.gguf")
+    assert draft_head(Files(), model, os.path) == head
+    # whole models with a head of their own are no heads, of themselves or of others
+    whole = tmp_path / "a" / "b"
+    own = touch(whole / "NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_S.gguf", 90)
+    touch(whole / "NemoChonk-Nano-95B-A7B-Preview-MTP-Q4_K-00001-of-00002.gguf", 1)
+    other = touch(whole / "NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS-00001-of-00002.gguf", 1)
+    touch(whole / "NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS-00002-of-00002.gguf", 99)
+    assert draft_head(Files(), own, os.path) is None
+    assert draft_head(Files(), other, os.path) is None
+    small = touch(whole / "NemoChonk-Nano-95B-A7B-Preview-MTP-Q8_0.gguf", 20)
+    assert draft_head(Files(), other, os.path) == small
 
 
 def test_heads_beside_above_and_in_an_mtp_directory(tmp_path):
@@ -215,6 +233,18 @@ def test_without_a_head_nothing_drafts(tmp_path):
     assert result.code == 0 and "--spec-type" not in result.argv
     assert native(out, spec).at("expert.source").value == (spec.model,)
     assert not any(asked(result, name) for name in DRAFT_FACTS) and stderr == ""
+
+
+@linux_launch
+def test_a_head_the_user_names_drafts_unmeasured(tmp_path):
+    inputs, spec, adapter, out, head = flash_launch(tmp_path)
+    result, _, _ = resolved(inputs, replace(spec, draft_model=head), adapter, out)
+    argv = list(result.argv)
+    assert result.code == 0 and argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    assert argv[argv.index("--spec-draft-model") + 1] == head
+    assert argv[argv.index("--spec-draft-n-max") + 1] == "3"
+    assert native(out, spec).at("expert.source").value == (spec.model, head)
+    assert not asked(result, "decode_probe")
 
 
 @linux_launch

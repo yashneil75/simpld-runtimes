@@ -844,6 +844,7 @@ struct mapped_decode_policy {
         bool clean = false;
     };
 
+    bool always = false; // every layer mapped, whatever is measured (vram.map_cache = 2)
     std::vector<size_t> layer_format;
     std::vector<double> format_bytes;
     std::vector<double> format_mapped_out_us;
@@ -923,7 +924,7 @@ struct mapped_decode_policy {
     // may make mapped decode slower.
     bool should_defer_initial(uint64_t committed_bytes, uint64_t enabled_slots,
             uint64_t total_deferred_experts) const noexcept {
-        if (layer_format.empty() || committed_bytes == 0 ||
+        if (always || layer_format.empty() || committed_bytes == 0 ||
                 total_deferred_experts == 0 || enabled_slots >= total_deferred_experts) {
             return false;
         }
@@ -943,13 +944,14 @@ struct mapped_decode_policy {
 
     bool prefer_mapped(size_t layer_index, int ntokens) const noexcept {
         const size_t mode = ntokens > 1 ? 1 : 0;
-        if (layer_index >= layer_format.size()) { return true; }
+        if (always || layer_index >= layer_format.size()) { return true; }
         if (modes[mode].evaluated) { return modes[mode].layers[layer_index].prefer_mapped; }
         const size_t other = mode ^ 1u;
         return modes[other].evaluated ? modes[other].layers[layer_index].prefer_mapped : true;
     }
 
     bool any_mapped() const noexcept {
+        if (always) { return true; }
         for (const auto & m : modes) {
             if (!m.evaluated) { continue; }
             for (const auto & l : m.layers) {
@@ -963,7 +965,7 @@ struct mapped_decode_policy {
     // Only evaluated modes activate device mappings: an observation in an unevaluated mode cannot
     // trigger settle() or page wiring before decide() prices it.
     bool layer_mapped_active(size_t layer_index) const noexcept {
-        if (layer_index >= layer_format.size()) { return true; }
+        if (always || layer_index >= layer_format.size()) { return true; }
         if (probe_active) { return true; }
         if (modes[0].evaluated && modes[0].layers[layer_index].prefer_mapped) { return true; }
         return modes[1].evaluated && modes[1].layers[layer_index].prefer_mapped;
@@ -1213,6 +1215,7 @@ struct mapped_decode_policy {
     // Evaluates the per-layer mapped vs CPU-sink placement for `ntokens` using the latest measured costs.
     // Returns true if one or more layers flipped mode.
     bool decide(int ntokens, uint64_t current_token, uint64_t committed_bytes = 0) {
+        if (always) { return false; }
         calibrate_mapped_out(current_token);
         const size_t mode = ntokens > 1 ? 1 : 0;
         auto & m = modes[mode];

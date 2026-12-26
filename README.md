@@ -58,6 +58,13 @@ The changes are not tied to one machine or model:
 - **CPU, any backend:** when a prompt sends several tokens to one expert, up to four are computed per pass over its weights. The results are bit for bit those of the one-row code.
 - **x86 CPUs with AVX2:** a new `IQ3_S` kernel, used when experts run on the CPU. It has two ways to look values up, and each core keeps the one it times as faster. The results are bit for bit the same.
 
+### Options to try on other hardware
+
+Two options were not faster on the laptop above, but may be on a machine with a faster GPU or more memory:
+
+- **Drafting for NemoChonk.** Put the model's MTP head (`mtp-*.gguf` or `*-MTP-*.gguf`) beside the model, and the first launch measures whether drafting pays and uses it only if so. To use it whatever that says, name it: `--draft-model head.gguf`. The server still stops drafting while it measures that plain decoding is faster. On the laptop, drafting one token at a time was about 4% slower than plain decoding, because two tokens in a row need mostly different experts.
+- **Cached experts on an integrated Vulkan GPU.** `--set vram.map_cache=1` lets the GPU compute the experts already in memory, where that measures faster; `=2` always does. On the laptop NemoChonk went from about 6.6 to 5.7 tokens per second with `2`. Discrete GPUs do not need it: they already keep and compute cached experts in their own memory.
+
 CUDA and Metal have their own GPU kernels, which are InferSSD's and unchanged here; they gain only the CPU part. Those packages are compiled and start-tested by the build, but have not been benchmarked on that hardware.
 
 ## Build from source

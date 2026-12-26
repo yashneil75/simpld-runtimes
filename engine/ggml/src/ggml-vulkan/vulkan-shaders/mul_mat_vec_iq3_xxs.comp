@@ -24,10 +24,15 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint hw = ibi * 49 + 1; // 98-byte blocks
+        const uint hw = a_base_hw + ibi * 49 + 1; // 98-byte blocks
         const uint qs4 = a_words_load4(hw + 2 * itid);
         const uint signscale = a_words_load4(hw + QUANT_K / 8 + 2 * ib32);
-        const float db = float(data_a[ibi].d) * (0.25 + 0.5 * float(signscale >> 28));
+#ifdef A_BLOCKS_BY_WORDS
+        const float d = unpackHalf2x16(a_words_load2(hw - 1)).x;
+#else
+        const float d = float(data_a[ibi].d);
+#endif
+        const float db = d * (0.25 + 0.5 * float(signscale >> 28));
 
         FLOAT_TYPE sum[NUM_COLS];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -69,11 +74,18 @@ void calc_superblock_cols(const uint a_offset, const uint b_offset, const uint i
 
         uint ibi = a_offset + first_row * num_blocks_per_row + i;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef A_BLOCKS_BY_WORDS
+            const uint hw = a_base_hw + ibi * 49 + 1;
+            const uint signscale = a_words_load4(hw + QUANT_K / 8 + 2 * ib32);
+            const float db = unpackHalf2x16(a_words_load2(hw - 1)).x * (0.25 + 0.5 * float(signscale >> 28));
+            const uint qs = a_words_load2(hw + 2 * itid + l);
+#else
             const uint signscale = pack32(u16vec2(
                 data_a_packed16[ibi].qs[QUANT_K / 8 + 2 * ib32],
                 data_a_packed16[ibi].qs[QUANT_K / 8 + 2 * ib32 + 1]));
             const float db = float(data_a[ibi].d) * (0.25 + 0.5 * float(signscale >> 28));
             const uint qs = uint(data_a_packed16[ibi].qs[2 * itid + l]);
+#endif
             const uint sign7 = bitfieldExtract(signscale, 7 * int(2 * (itid & 1) + l), 7);
             // bit 7 is not stored: the number of negated values is always even
             const uint sign = sign7 | ((bitCount(sign7) & 1) << 7);
