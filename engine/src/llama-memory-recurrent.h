@@ -149,6 +149,12 @@ public:
         uint32_t  rs_last_ntok = 0;
         uint32_t  rs_cum_back  = 0;
 
+        // gdn_log: the logged tokens the state of this content is behind by, a rollback seq_rm made (rs_idx) not
+        // taken off yet; and what the graph of the current ubatch runs before its tokens: how many, from which slot
+        uint32_t  log_n       = 0;
+        uint32_t  log_pending = 0;
+        uint32_t  log_slot    = 0;
+
         std::set<llama_seq_id> seq_id;
 
         bool has_seq_id(const llama_seq_id & id) const {
@@ -176,6 +182,7 @@ public:
         int32_t  rs_z = -1;
         std::vector<mem_cell> cells;
         std::vector<uint32_t> rs_idx;
+        std::vector<uint32_t> log_bank;
         keep_request keep;
     };
 
@@ -201,6 +208,23 @@ public:
     ggml_gdn_replay_fn replay_fn = nullptr;
 
     void apply_pending_replay(bool sync = true, llama_seq_id target_seq_id = -1);
+
+    // GDN rollback without a copy of the state a token, where the backend runs ggml_gated_delta_net_log: s_l holds one
+    // row a cell, the state after the first token of the last short ubatch (a draft's verification), and s_log_l the
+    // inputs of its other tokens, which the next ubatch's op runs first, but for those a rollback dropped. Each cell
+    // has two slots of the log, as an op writes one while it reads the other: log_bank is the one last written.
+    bool gdn_log = false;
+    ggml_backend_t gdn_log_backend = nullptr;
+    std::vector<ggml_tensor *> s_log_l;
+    std::vector<uint32_t> log_bank;
+    // the last tokens of a ubatch that go to the log
+    uint32_t log_tokens(uint32_t n_seq_tokens) const { return keeps_planes(n_seq_tokens) ? n_seq_tokens - 1 : 0; }
+    // cells whose state the last find_slot found must be brought up to date before the ubatch: a graph that copies it
+    // elsewhere, or keeps one inside the ubatch, does not run the log
+    std::vector<uint32_t> log_flush;
+    void flush_log(uint32_t cell_id);
+    // the state of a cell `back` tokens before its last, computed on the host
+    void log_state(int32_t il, uint32_t cell_id, uint32_t back, std::vector<float> & state) const;
 
 private:
     const llm_arch        arch;
@@ -293,6 +317,14 @@ public:
     bool          is_replay_mode() const;
     // whether the first n_seqs states are read from the very cells the ubatch writes
     bool          states_in_place(uint32_t n_seqs) const;
+    // the GDN states are one row a cell and a log (llama_memory_recurrent::gdn_log); their rows, without the planes of
+    // the other states; whether the first n_seqs are read from the cells the ubatch writes; an op's `pending` row
+    bool          is_gdn_log() const;
+    ggml_tensor * get_s_log_l(int32_t il) const;
+    uint32_t      get_log_tokens(uint32_t n_seq_tokens) const;
+    int32_t       s_row(int i) const;
+    bool          s_in_place(uint32_t n_seqs) const;
+    void          get_log_pending(int i, int32_t * pending) const;
     ggml_tensor * get_s_prev_l(int32_t il) const;
     ggml_tensor * get_s_replay_kv_l(int32_t il) const;
     ggml_tensor * get_s_replay_gb_l(int32_t il) const;

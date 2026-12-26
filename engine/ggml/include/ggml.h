@@ -2745,6 +2745,31 @@ extern "C" {
             struct ggml_tensor  * state,
             struct ggml_tensor  * planes);
 
+    // ggml_gated_delta_net for a recurrent cache that rolls back by tokens without a copy of the state for each:
+    // the cache holds one state a cell, `base`, and a log of the tokens that follow it.
+    //
+    // state:   [S_v*S_v*H, n_seqs], where the sequences' states are read; may be `base` itself (in place)
+    // base:    [S_v*S_v*H, n_seqs], written in place: the state before the ubatch's last n_log tokens
+    // log:     [S_v*(H_k + H) + 2*H, n_slot_tokens, n_slots], F32, written in place: slots of k, v, g and beta a token
+    // pending: I32 [4, n_seqs]: the logged tokens to run on `state` first, the slot they are in, the slot the last
+    //          n_log tokens go to (never one that is read), 0
+    //
+    // n_log is 0 (base gets the final state) or at most n_slot_tokens. The gate is a scalar a head. The result holds the
+    // attention output only, (S_v*H, n_tokens*n_seqs). It must run on a backend whose memory holds base and log, one that
+    // has GGML_GDN_LOG_PROC.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_log(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * base,
+            struct ggml_tensor  * log,
+            struct ggml_tensor  * pending,
+            int                   n_log);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

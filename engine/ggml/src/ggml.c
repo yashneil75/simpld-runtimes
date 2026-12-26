@@ -6874,6 +6874,45 @@ struct ggml_tensor * ggml_gated_delta_net_planes(
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, planes);
 }
 
+struct ggml_tensor * ggml_gated_delta_net_log(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * base,
+        struct ggml_tensor  * log,
+        struct ggml_tensor  * pending,
+        int                   n_log) {
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+
+    GGML_ASSERT(g->ne[0] == 1);
+    GGML_ASSERT(q->ne[1] == k->ne[1] && k->ne[3] == n_seqs);
+    GGML_ASSERT(base->type == GGML_TYPE_F32 && ggml_is_contiguous(base));
+    GGML_ASSERT(base->ne[0] == S_v * S_v * H && base->ne[1] == n_seqs && ggml_nelements(base) == base->ne[0] * n_seqs);
+    GGML_ASSERT(log->type == GGML_TYPE_F32 && ggml_is_contiguous(log));
+    GGML_ASSERT(log->ne[0] == S_v * (k->ne[1] + H) + 2 * H);
+    GGML_ASSERT(pending->type == GGML_TYPE_I32 && ggml_is_contiguous(pending) && pending->ne[0] == 4 && pending->ne[1] == n_seqs);
+    GGML_ASSERT(n_log >= 0 && n_log <= log->ne[1] && n_log <= n_tokens);
+    // a dispatch replays the pending tokens and logs the last ones: the logged tokens must be in the first
+    GGML_ASSERT(n_log == 0 || n_tokens <= GGML_GATED_DELTA_NET_TOKENS_PER_DISPATCH);
+
+    // a single plane with a step of 0 passes the checks of ggml_gated_delta_net_planes
+    struct ggml_tensor * plane = ggml_view_3d(ctx, base, base->ne[0], 1, n_seqs, 0, base->nb[1], 0);
+    struct ggml_tensor * result = ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, plane);
+
+    ggml_set_op_params_i32(result, 0, n_log);
+    result->src[7] = log;
+    result->src[8] = pending;
+
+    return result;
+}
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(

@@ -4502,6 +4502,131 @@ struct test_gated_delta_net_in_place : public test_case {
     }
 };
 
+// ggml_gated_delta_net_log as a recurrent cache uses it: an op on the first n1 tokens, that leaves the state after one
+// of them and logs the others; a rollback by `back`; an op on n2 more tokens, that runs the kept logged tokens first and
+// leaves the final state. In place on cells 1 .. n_seqs of a cache of n_seqs + 1. The outputs and the final state must
+// equal those of the plain op on the kept tokens, on each backend, and the backend must match the CPU.
+struct test_gated_delta_net_log : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n1;
+    const int64_t back;
+    const int64_t n2;
+    const int64_t n_seqs;
+    const int     v_repeat;
+
+    int64_t n_self = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(head_count, head_size, n1, back, n2, n_seqs, v_repeat);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double e = nmse(a, b, n);
+        // the kept tokens run in another loop of the shader, which may round differently
+        for (const float * x : { a, b }) {
+            e = std::max(e, nmse(x, x + n_self, n_self) * 1e3);
+        }
+        return e;
+    }
+
+    test_gated_delta_net_log(int64_t head_count, int64_t head_size, int64_t n1, int64_t back, int64_t n2, int64_t n_seqs, int v_repeat)
+        : head_count(head_count), head_size(head_size), n1(n1), back(back), n2(n2), n_seqs(n_seqs), v_repeat(v_repeat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S  = head_size;
+        const int64_t H  = head_count * v_repeat;
+        const int64_t D  = S * S * H;
+        const int64_t nk = n1 - back;
+
+        const auto input = [&](const char * name, int64_t ne0, int64_t ne1, int64_t n) {
+            ggml_tensor * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne0, ne1, n, n_seqs);
+            ggml_set_name(t, name);
+            return t;
+        };
+        struct tokens { ggml_tensor * q, * k, * v, * g, * beta; };
+        const auto inputs = [&](int64_t n) {
+            return tokens { input("q", S, head_count, n), input("k", S, head_count, n), input("v", S, H, n),
+                            input("g", 1, H, n), input("beta", 1, H, n) };
+        };
+        const tokens a = inputs(n1);
+        const tokens b = inputs(n2);
+        // the kept tokens of a, then b
+        const auto join = [&](ggml_tensor * x, ggml_tensor * y) {
+            return ggml_concat(ctx, ggml_cont(ctx, ggml_view_4d(ctx, x, x->ne[0], x->ne[1], nk, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0)), y, 2);
+        };
+        const auto flat = [&](ggml_tensor * x) {
+            x = ggml_is_contiguous(x) ? x : ggml_cont(ctx, x);
+            return ggml_reshape_1d(ctx, x, ggml_nelements(x));
+        };
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_seqs + 1);
+        ggml_set_name(cache, "cache");
+        const size_t row = cache->nb[1];
+        ggml_tensor * log = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S * (head_count + H) + 2 * H, n1, 2 * (n_seqs + 1));
+        ggml_set_name(log, "log");
+        ggml_tensor * pend1 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_seqs);
+        ggml_tensor * pend2 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_seqs);
+        ggml_set_name(pend1, "pend1");
+        ggml_set_name(pend2, "pend2");
+
+        ggml_tensor * ref = ggml_gated_delta_net(ctx, join(a.q, b.q), join(a.k, b.k), join(a.v, b.v), join(a.g, b.g),
+                join(a.beta, b.beta), ggml_cont(ctx, ggml_view_2d(ctx, cache, D, n_seqs, row, row)));
+        // [S*H, tokens nk .. nk + n2, n_seqs], and the final states
+        ggml_tensor * r_attn = ggml_view_3d(ctx, ref, S * H, n2, n_seqs, ref->nb[1], ref->nb[1] * (nk + n2), ref->nb[1] * nk);
+        ggml_tensor * r_st   = ggml_view_1d(ctx, ref, D * n_seqs, ref->nb[1] * (nk + n2) * n_seqs);
+        ggml_tensor * other  = ggml_cont(ctx, ggml_view_1d(ctx, cache, D, 0));
+        ggml_tensor * want   = ggml_concat(ctx, ggml_concat(ctx, flat(r_attn), flat(r_st), 0), other, 0);
+        n_self = ggml_nelements(want);
+
+        // a zero from a tensor orders the ops that write in place after it
+        const auto after = [&](ggml_tensor * x, ggml_tensor * dep) {
+            return ggml_add(ctx, x, ggml_scale(ctx, ggml_sum(ctx, dep), 0.0f));
+        };
+        const auto cells = [&]() { return ggml_view_2d(ctx, cache, D, n_seqs, row, row); };
+        ggml_tensor * op1 = ggml_gated_delta_net_log(ctx, after(a.q, want), a.k, a.v, a.g, a.beta, cells(), cells(), log, pend1, n1 - 1);
+        ggml_tensor * op2 = ggml_gated_delta_net_log(ctx, after(b.q, op1),  b.k, b.v, b.g, b.beta, cells(), cells(), log, pend2, 0);
+        ggml_tensor * one = ggml_scale_bias(ctx, ggml_sum(ctx, op2), 0.0f, 1.0f);
+        ggml_tensor * st  = ggml_mul(ctx, ggml_view_1d(ctx, cache, D * n_seqs, row), one);
+        ggml_tensor * oth = ggml_mul(ctx, ggml_view_1d(ctx, cache, D, 0), one);
+        ggml_tensor * got = ggml_concat(ctx, ggml_concat(ctx, flat(op2), st, 0), oth, 0);
+        return ggml_concat(ctx, got, want, 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const float qk = sqrtf(3.0f / head_size);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -1.0f, -0.01f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
+                init_tensor_uniform(t, -qk, qk);
+            } else if (strncmp(t->name, "pend", 4) == 0) {
+                // the sequences' slots in reverse, so that none is at its own place
+                const bool second = t->name[4] == '2';
+                std::vector<int32_t> data;
+                for (int64_t s = 0; s < n_seqs; s++) {
+                    const int32_t slot = int32_t(2 * (n_seqs - s));
+                    data.insert(data.end(), { second ? int32_t(n1 - 1 - back) : 0, second ? slot : slot + 1, second ? slot + 1 : slot, 0 });
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -11644,6 +11769,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_in_place(4, 32, 3, 2, 2));
     test_cases.emplace_back(new test_gated_delta_net_in_place(4, 128, 1, 2, 1));
     test_cases.emplace_back(new test_gated_delta_net_in_place(2, 32, 514, 1, 1));
+    // head_count, head_size, n1, back, n2, n_seqs, v_repeat
+    test_cases.emplace_back(new test_gated_delta_net_log(16, 128, 4, 0, 4, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net_log(16, 128, 4, 2, 1, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net_log(16, 128, 4, 3, 2, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net_log(8, 128, 8, 3, 4, 2, 1));
+    test_cases.emplace_back(new test_gated_delta_net_log(4, 64, 5, 1, 3, 3, 2));
+    test_cases.emplace_back(new test_gated_delta_net_log(4, 32, 3, 1, 5, 2, 1));
+    test_cases.emplace_back(new test_gated_delta_net_log(2, 32, 4, 1, 514, 2, 2));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging

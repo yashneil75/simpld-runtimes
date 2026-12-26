@@ -12385,6 +12385,93 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 }
 
 
+// ggml_gated_delta_net_log: heads [ir0, ir1) over the sequences
+static void ggml_compute_forward_gated_delta_net_log_one_chunk(
+    const ggml_compute_params * params,
+    ggml_tensor * dst,
+    int64_t ir0,
+    int64_t ir1) {
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * v       = dst->src[2];
+    const ggml_tensor * g       = dst->src[3];
+    const ggml_tensor * beta    = dst->src[4];
+    const ggml_tensor * state   = dst->src[5];
+    const ggml_tensor * base    = dst->src[6];
+    const ggml_tensor * log     = dst->src[7];
+    const ggml_tensor * pending = dst->src[8];
+
+    const int64_t S     = v->ne[0];
+    const int64_t H     = v->ne[1];
+    const int64_t H_k   = k->ne[1];
+    const int64_t n     = v->ne[2];
+    const int64_t n_log = ggml_get_op_params_i32(dst, 0);
+    const float   scale = 1.0f / sqrtf((float) S);
+
+    // the state of one head, as it runs through the tokens
+    float * s = (float *) params->wdata + params->ith * (S * S + CACHE_LINE_SIZE_F32) + CACHE_LINE_SIZE_F32;
+
+    // one token: decay, then add k * delta; q and out are null for a token that was output already
+    const auto step = [&](const float * kt, const float * vt, float gt, float bt, const float * qt, float * out) {
+        const float decay = expf(gt);
+        for (int64_t j = 0; j < S; ++j) {
+            float * row = s + j * S;
+            ggml_vec_scale_f32(S, row, decay);
+            float sum_k = 0.0f;
+            ggml_vec_dot_f32(S, &sum_k, 0, row, 0, kt, 0, 1);
+            ggml_vec_mad_f32(S, row, kt, (vt[j] - sum_k) * bt);
+            if (out) {
+                float sum_q = 0.0f;
+                ggml_vec_dot_f32(S, &sum_q, 0, row, 0, qt, 0, 1);
+                out[j] = sum_q * scale;
+            }
+        }
+    };
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t h   = ir % H;
+        const int64_t sq  = ir / H;
+        const int64_t h_k = h % H_k;
+
+        const int32_t * pend = (const int32_t *) ((const char *) pending->data + sq * pending->nb[1]);
+        const auto log_row = [&](int32_t slot, int64_t t) {
+            return (float *) ((char *) log->data + slot * log->nb[2] + t * log->nb[1]);
+        };
+
+        memcpy(s, (const float *) state->data + (sq * H + h) * S * S, S * S * sizeof(float));
+        for (int64_t t = 0; t < pend[0]; ++t) {
+            const float * row = log_row(pend[1], t);
+            step(row + h_k * S, row + (H_k + h) * S, row[(H_k + H) * S + h], row[(H_k + H) * S + H + h], nullptr, nullptr);
+        }
+
+        float * base_out = (float *) ((char *) base->data + sq * base->nb[2]) + h * S * S;
+        for (int64_t t = 0; t < n; ++t) {
+            const float * kt = (const float *) ((const char *) k->data + sq * k->nb[3] + t * k->nb[2] + h_k * k->nb[1]);
+            const float * qt = (const float *) ((const char *) q->data + sq * q->nb[3] + t * q->nb[2] + h_k * q->nb[1]);
+            const float * vt = (const float *) ((const char *) v->data + sq * v->nb[3] + t * v->nb[2] + h * v->nb[1]);
+            const float   gt = *(const float *) ((const char *) g->data    + sq * g->nb[3]    + t * g->nb[2]    + h * g->nb[1]);
+            const float   bt = *(const float *) ((const char *) beta->data + sq * beta->nb[3] + t * beta->nb[2] + h * beta->nb[1]);
+
+            if (t >= n - n_log) {
+                if (t == n - n_log) {
+                    memcpy(base_out, s, S * S * sizeof(float));
+                }
+                float * row = log_row(pend[2], t - (n - n_log));
+                if (h < H_k) {
+                    memcpy(row + h * S, kt, S * sizeof(float));
+                }
+                memcpy(row + (H_k + h) * S, vt, S * sizeof(float));
+                row[(H_k + H) * S + h]     = gt;
+                row[(H_k + H) * S + H + h] = bt;
+            }
+            step(kt, vt, gt, bt, qt, (float *) dst->data + ((sq * n + t) * H + h) * S);
+        }
+        if (n_log == 0) {
+            memcpy(base_out, s, S * S * sizeof(float));
+        }
+    }
+}
+
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12421,7 +12508,11 @@ static void ggml_compute_forward_gated_delta_net_f32(
         const int64_t ir0 = dr * current_chunk;
         const int64_t ir1 = MIN(ir0 + dr, nr);
 
-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
+        if (dst->src[7]) {
+            ggml_compute_forward_gated_delta_net_log_one_chunk(params, dst, ir0, ir1);
+        } else {
+            ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
+        }
         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }

@@ -3293,6 +3293,9 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         const int64_t S_v = node->src[2]->ne[0];
                         cur = S_v * sizeof(float) * n_tasks;
+                        if (node->src[7]) { // ggml_gated_delta_net_log: a head's state a thread
+                            cur = (S_v * S_v + CACHE_LINE_SIZE_F32) * sizeof(float) * n_tasks;
+                        }
                     } break;
                 case GGML_OP_LIGHTNING_INDEXER:
                     {

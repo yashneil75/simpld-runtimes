@@ -437,6 +437,26 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+void llm_graph_input_rs::set_input_log(const llama_memory_recurrent_context * mctx) const {
+    // either has no buffer where the graph does not read it
+    if (s_rows && s_rows->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(s_rows->buffer));
+        for (int64_t i = 0; i < s_rows->ne[0]; ++i) {
+            ((int32_t *) s_rows->data)[i] = mctx->s_row(i);
+        }
+    }
+    if (s_pending && s_pending->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host_accessible(s_pending->buffer));
+        for (int64_t i = 0; i < s_pending->ne[1]; ++i) {
+            mctx->get_log_pending(i, (int32_t *) s_pending->data + 4 * i);
+        }
+    }
+}
+
+bool llm_graph_input_rs::can_reuse_log(const llama_memory_recurrent_context * mctx, uint32_t n_seqs) const {
+    return s_in_place == mctx->s_in_place(n_seqs);
+}
+
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
@@ -452,6 +472,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->s_copy(i);
         }
     }
+    set_input_log(mctx);
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
@@ -470,6 +491,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= rs_z == mctx->get_rs_z();
     res &= keep == mctx->get_keep();
     res &= in_place == (params.ubatch.n_seq_tokens == 1 && mctx->states_in_place(params.ubatch.n_seqs));
+    res &= can_reuse_log(mctx, params.ubatch.n_seqs);
 
     return res;
 }
@@ -1175,6 +1197,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_input_log(mctx->get_recr());
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1205,6 +1228,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    res &= inp_rs->can_reuse_log(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -1235,6 +1259,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_input_log(mctx->get_recr());
 }
 
 bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
@@ -1264,6 +1289,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    res &= inp_rs->can_reuse_log(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -1315,6 +1341,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_input_log(mctx->get_recr());
 }
 
 bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
@@ -1352,6 +1379,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    res &= inp_rs->can_reuse_log(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -1420,6 +1448,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_input_log(mctx->get_recr());
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1476,6 +1505,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->keep == mctx->get_recr()->get_keep();
+    res &= inp_rs->can_reuse_log(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -4538,7 +4568,8 @@ ggml_tensor * llm_graph_context::build_rs(
 
     // copy extra states which won't be changed further (between n_seqs and n_rs)
     if (n_rs > (uint32_t) n_seqs) {
-        ggml_tensor * states_extra = ggml_get_rows(ctx0, states, state_copy_extra);
+        // the view starts off the alignment some backends bind the indices at
+        ggml_tensor * states_extra = ggml_get_rows(ctx0, states, ggml_cont(ctx0, state_copy_extra));
         ggml_build_forward_expand(gf,
             ggml_cpy(ctx0,
                 states_extra,
@@ -4570,6 +4601,15 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     // one token at a time only: a draft's rollback moves the state between planes, and each move would rebuild the graph
     inp->in_place = ubatch.n_seq_tokens == 1 && mctx_cur->states_in_place(ubatch.n_seqs);
 
+    if (mctx_cur->is_gdn_log()) {
+        inp->s_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+        ggml_set_input(inp->s_rows);
+        inp->s_pending = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, n_seqs);
+        ggml_set_input(inp->s_pending);
+        // a rollback only changes these inputs, so a draft's rounds reuse the graph
+        inp->s_in_place = mctx_cur->s_in_place(ubatch.n_seqs);
+    }
+
     return inp;
 }
 
@@ -4599,6 +4639,19 @@ ggml_tensor * llm_graph_context::build_rs_in_place(
         ggml_tensor * s,
             int32_t   state_size,
             int32_t   n_seqs) const {
+    if (inp->s_rows && s->ne[1] == (int64_t) inp->mctx->get_size()) {
+        const auto * mctx_cur = inp->mctx;
+        const int64_t n_rs = mctx_cur->get_n_rs();
+        return build_rs(s,
+            ggml_view_1d(ctx0, inp->s_rows, n_seqs, 0),
+            ggml_view_1d(ctx0, inp->s_rows, n_rs - n_seqs, n_seqs * inp->s_rows->nb[0]),
+            state_size, n_seqs, n_rs, mctx_cur->get_head(), mctx_cur->get_size(), mctx_cur->get_rs_z(),
+            [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * rows) {
+                return inp->s_in_place ?
+                    ggml_view_2d(ctx, states, state_size, n_seqs, states->nb[1], inp->head * states->nb[1]) :
+                    ggml_get_rows(ctx, states, rows);
+            });
+    }
     if (!inp->in_place) {
         return build_rs(inp, s, state_size, n_seqs);
     }

@@ -109,6 +109,7 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 #endif
 
 #include "ggml-impl.h"
+#include "ggml-gdn-replay.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-vulkan-shaders.hpp"
@@ -1134,6 +1135,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net[3][2];
     // the same writing the state after each token into planes (ggml_gated_delta_net_planes)
     vk_pipeline pipeline_gated_delta_net_planes[3][2];
+    vk_pipeline pipeline_gated_delta_net_log[3];
     // the same for sources off the device's buffer offset alignment (ggml_vk_gated_delta_net_misaligned)
     vk_pipeline pipeline_gated_delta_net_misalign[3][2];
     vk_pipeline pipeline_ssm_scan_f32_d128;
@@ -1959,6 +1961,11 @@ struct vk_op_gated_delta_net_push_constants {
 struct vk_op_gated_delta_net_planes_push_constants {
     vk_op_gated_delta_net_push_constants base;
     uint32_t sp1, sp2;
+};
+// ggml_gated_delta_net_log: the step from a sequence's base to the next, in floats, and the log's
+struct vk_op_gated_delta_net_log_push_constants {
+    vk_op_gated_delta_net_push_constants base;
+    uint32_t sp2, slot_tokens, n_log;
 };
 // the variant for sources off the device's buffer offset alignment: each source's offset from its aligned
 // descriptor, in floats (get_misalign_bytes)
@@ -6089,6 +6096,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
             {"gated_delta_net_planes_f32_d64",  "gated_delta_net_planes_f32_d64_kda"},
             {"gated_delta_net_planes_f32_d128", "gated_delta_net_planes_f32_d128_kda"},
         };
+        const char * gdn_log_names[] = {
+            "gated_delta_net_log_f32_d32", "gated_delta_net_log_f32_d64", "gated_delta_net_log_f32_d128",
+        };
         const char * gdn_misalign_names[][2] = {
             {"gated_delta_net_misalign_f32_d32",  "gated_delta_net_misalign_f32_d32_kda"},
             {"gated_delta_net_misalign_f32_d64",  "gated_delta_net_misalign_f32_d64_kda"},
@@ -6099,21 +6109,18 @@ static void ggml_vk_load_shaders(vk_device& device) {
             const uint32_t S_V = gdn_sizes[si];
             GGML_ASSERT(is_pow2(S_V));
 
-            uint32_t lanes_per_column;
-            if (S_V >= 128u && device->subgroup_clustered) {
-                lanes_per_column = 8u;
-            } else {
-                // Use largest power-of-two that divides both S_V and subgroup_size so that
-                // (1) S_V % lanes_per_column == 0 and (2) S_V % (subgroup_size / lanes_per_column) == 0.
-                // This means we don't need extra bounds checking logic in the shader.
-                lanes_per_column = std::min(S_V, device->subgroup_size);
-            }
+            // Use largest power-of-two that divides both S_V and subgroup_size so that
+            // (1) S_V % lanes_per_column == 0 and (2) S_V % (4 * subgroup_size / lanes_per_column) == 0.
+            // This means we don't need extra bounds checking logic in the shader.
+            const uint32_t lanes_per_column = std::min(S_V, device->subgroup_size);
 
             const bool need_clustered_shader = lanes_per_column != 1 && (lanes_per_column < device->subgroup_size);
             size_t gdn_len;
             const void * gdn_data;
             size_t gdn_planes_len;
             const void * gdn_planes_data;
+            size_t gdn_log_len;
+            const void * gdn_log_data;
             size_t gdn_misalign_len;
             const void * gdn_misalign_data;
             if (use_subgroup_reduce && need_clustered_shader) {
@@ -6121,6 +6128,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
                 gdn_data = (const void *)gated_delta_net_f32_data;
                 gdn_planes_len = gated_delta_net_planes_f32_len;
                 gdn_planes_data = (const void *)gated_delta_net_planes_f32_data;
+                gdn_log_len = gated_delta_net_log_f32_len;
+                gdn_log_data = (const void *)gated_delta_net_log_f32_data;
                 gdn_misalign_len = gated_delta_net_misalign_f32_len;
                 gdn_misalign_data = (const void *)gated_delta_net_misalign_f32_data;
             } else if (use_subgroup_reduce) {
@@ -6128,6 +6137,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
                 gdn_data = (const void *)gated_delta_net_f32_nocluster_data;
                 gdn_planes_len = gated_delta_net_planes_f32_nocluster_len;
                 gdn_planes_data = (const void *)gated_delta_net_planes_f32_nocluster_data;
+                gdn_log_len = gated_delta_net_log_f32_nocluster_len;
+                gdn_log_data = (const void *)gated_delta_net_log_f32_nocluster_data;
                 gdn_misalign_len = gated_delta_net_misalign_f32_nocluster_len;
                 gdn_misalign_data = (const void *)gated_delta_net_misalign_f32_nocluster_data;
             } else {
@@ -6135,13 +6146,19 @@ static void ggml_vk_load_shaders(vk_device& device) {
                 gdn_data = (const void *)gated_delta_net_f32_shmem_data;
                 gdn_planes_len = gated_delta_net_planes_f32_shmem_len;
                 gdn_planes_data = (const void *)gated_delta_net_planes_f32_shmem_data;
+                gdn_log_len = gated_delta_net_log_f32_shmem_len;
+                gdn_log_data = (const void *)gated_delta_net_log_f32_shmem_data;
                 gdn_misalign_len = gated_delta_net_misalign_f32_shmem_len;
                 gdn_misalign_data = (const void *)gated_delta_net_misalign_f32_shmem_data;
             }
 
-            const uint32_t cols_per_wg = device->subgroup_size / lanes_per_column;
+            // a lane holds rows of 4 columns (COLS in the shader)
+            const uint32_t cols_per_wg = 4 * device->subgroup_size / lanes_per_column;
             const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
 
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_log[si],
+                gdn_log_names[si], gdn_log_len, gdn_log_data, "main", 10, sizeof(vk_op_gated_delta_net_log_push_constants),
+                wg_denoms, {S_V, 0, device->subgroup_size, lanes_per_column, GGML_GATED_DELTA_NET_TOKENS_PER_DISPATCH}, 1, true, use_subgroup_reduce, device->subgroup_size);
             for (uint32_t kda = 0; kda < 2; kda++) {
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
                     gdn_names[si][kda], gdn_len, gdn_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
@@ -12106,6 +12123,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 case 128: si = 2; break;
                 default: return nullptr;
             }
+            if (dst->src[7]) {
+                return ctx->device->pipeline_gated_delta_net_log[si];
+            }
             // ggml_gated_delta_net_planes: the state after each token into the planes, src[6]
             if (dst->src[6]) {
                 return ctx->device->pipeline_gated_delta_net_planes[si][kda];
@@ -13098,7 +13118,15 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
             ggml_vk_sync_buffers(ctx, subctx);
         }
         pc.t_begin = t0;
-        if (planes) {
+        if (const ggml_tensor * log = dst->src[7]) {
+            const vk_op_gated_delta_net_log_push_constants pc_log = {
+                pc, (uint32_t)(planes->nb[2] / sizeof(float)), (uint32_t)log->ne[1], (uint32_t)ggml_get_op_params_i32(dst, 0),
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+                 ggml_vk_tensor_subbuffer(ctx, planes), ggml_vk_tensor_subbuffer(ctx, log), ggml_vk_tensor_subbuffer(ctx, dst->src[8])},
+                pc_log, { H, n_seqs, S_v });
+        } else if (planes) {
             const vk_op_gated_delta_net_planes_push_constants pc_planes = {
                 pc, (uint32_t)(planes->nb[1] / sizeof(float)), (uint32_t)(planes->nb[2] / sizeof(float)),
             };
@@ -15931,9 +15959,10 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_contex
 
 static void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready, bool pace_submit = false);
 
-// a source the op writes in place: the planes of ggml_gated_delta_net_planes
+// a source the op writes in place: the planes of ggml_gated_delta_net_planes, the base and the log of
+// ggml_gated_delta_net_log
 static bool ggml_vk_src_written(const ggml_tensor * node, uint32_t i) {
-    return node->op == GGML_OP_GATED_DELTA_NET && i == 6;
+    return node->op == GGML_OP_GATED_DELTA_NET && (i == 6 || i == 7);
 }
 
 // Returns true if node has enqueued work into the queue, false otherwise
@@ -21700,6 +21729,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *) ggml_backend_vk_set_abort_callback;
     }
+    if (strcmp(name, GGML_GDN_LOG_PROC) == 0) {
+        return (void *) ggml_gated_delta_net_log;
+    }
     if (strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_kv_stream_v1;
     }
@@ -22442,7 +22474,11 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
             tensor_clone = ggml_rwkv_wkv7(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3],
             src_clone[4], src_clone[5], src_clone[6]);
         } else if (tensor->op == GGML_OP_GATED_DELTA_NET) {
-            tensor_clone = src_clone[6] ?
+            tensor_clone = src_clone[7] ?
+                ggml_gated_delta_net_log(ggml_ctx, src_clone[0], src_clone[1],
+                src_clone[2], src_clone[3], src_clone[4], src_clone[5],
+                ggml_reshape_2d(ggml_ctx, src_clone[6], src_clone[6]->ne[0], src_clone[6]->ne[2]), src_clone[7], src_clone[8],
+                ggml_get_op_params_i32(tensor, 0)) : src_clone[6] ?
                 ggml_gated_delta_net_planes(ggml_ctx, src_clone[0], src_clone[1],
                 src_clone[2], src_clone[3], src_clone[4], src_clone[5], src_clone[6]) :
                 ggml_gated_delta_net(ggml_ctx, src_clone[0], src_clone[1],

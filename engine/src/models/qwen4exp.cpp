@@ -1221,7 +1221,7 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     ggml_tensor * k_conv_unrep = k_conv;
 
     // repeat to match shapes when head keys != value keys; unneeded with the fused GDN
-    if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
+    if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch) && (!mctx_cur->is_gdn_log() || inp->keep >= 0)) {
         GGML_ASSERT(num_v_heads % num_k_heads == 0);
         q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
         k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
@@ -1234,6 +1234,16 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     std::pair<ggml_tensor *, ggml_tensor *> attn_out = { nullptr, nullptr };
     if (inp->keep >= 0) {
         attn_out = build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (mctx_cur->is_gdn_log()) {
+        // One state a cell, and a log of the tokens after it: the op runs those a draft's verification kept, then the
+        // ubatch's, and leaves the state and the log the next ubatch may roll back in.
+        ggml_tensor * base = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                mctx_cur->get_head() * ssm_states_all->nb[1]);
+        ggml_tensor * gdn = ggml_gated_delta_net_log(ctx0, q_conv, k_conv_unrep, v_conv, gate, beta,
+                ggml_reshape_2d(ctx0, state, hparams.n_embd_s(), n_seqs), base, mctx_cur->get_s_log_l(il), inp->s_pending,
+                mctx_cur->get_log_tokens(n_seq_tokens));
+        cb(gdn, n_seq_tokens == 1 ? LLAMA_TENSOR_NAME_FGDN_AR : LLAMA_TENSOR_NAME_FGDN_CH, il);
+        attn_out = { ggml_reshape_4d(ctx0, gdn, head_v_dim, num_v_heads, n_seq_tokens, n_seqs), nullptr };
     } else if (keeps_planes() && mctx_cur->is_replay_mode()) {
         // Constant-plane (1 full snapshot) strict-F32 speculative rollback: save pre-step state + lightweight per-token
         // replay inputs, then fall through to build_delta_net (single final state to Plane 0).

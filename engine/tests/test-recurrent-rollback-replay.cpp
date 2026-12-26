@@ -214,6 +214,7 @@ bool write_qwen4exp_replay_gguf(const std::filesystem::path & path) {
 struct replay_tensor_probe {
     int64_t   s_l0_rows    = -1;
     int64_t   s_prev_rows  = -1;
+    bool      has_log      = false;
     ggml_type s_prev_type  = GGML_TYPE_COUNT;
     ggml_type rkv_type     = GGML_TYPE_COUNT;
     ggml_type rx_type      = GGML_TYPE_COUNT;
@@ -222,6 +223,7 @@ struct replay_tensor_probe {
         if (!t) { return; }
         std::string_view name(t->name);
         if (name == "cache_s_l0") { s_l0_rows = t->ne[1]; }
+        if (name == "cache_s_log_l0") { has_log = true; }
         if (name == "cache_s_prev_l0") { s_prev_rows = t->ne[1]; s_prev_type = t->type; }
         if (name == "cache_s_rkv_l0") { rkv_type = t->type; }
         if (name == "cache_r_rx_l0") { rx_type = t->type; }
@@ -323,18 +325,18 @@ void assert_logits_match(const char * tag, const std::vector<float> & got, const
     std::printf("PASS [%s]: max_abs_diff=%.3e, argmax=%d\n", tag, diff, ag);
 }
 
-ggml_backend_dev_t find_replay_gpu_dev() {
+ggml_backend_dev_t find_dev_with(const char * proc) {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-        if (reg && ggml_backend_reg_get_proc_address(reg, GGML_GDN_REPLAY_PROC) != nullptr) {
+        if (reg && ggml_backend_reg_get_proc_address(reg, proc) != nullptr) {
             return dev;
         }
     }
     return nullptr;
 }
 
-void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, ggml_backend_dev_t pinned_dev, bool expect_replay_mode, const char * label) {
+void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, ggml_backend_dev_t pinned_dev, bool expect_replay_mode, const char * label, bool expect_log = false) {
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = ngl;
     ggml_backend_dev_t pinned_devs[2] = { pinned_dev, nullptr };
@@ -387,6 +389,9 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, g
         }
         std::printf("PASS [%s 1-plane-layout]: cache_s_l0 rows=%lld (1 plane vs %lld), strict F32 replay caches active\n",
                 label, (long long) exp_rows_1p, (long long) (1 + cp_replay.n_rs_seq));
+    } else if (expect_log) {
+        // One state a cell, and a log of the tokens after it.
+        GGML_ASSERT(probe.s_l0_rows == exp_rows_1p && probe.s_prev_rows == -1 && probe.has_log);
     } else {
         // Multi-plane fallback: (1 + n_rs_seq) * n_seq_max rows.
         GGML_ASSERT(probe.s_l0_rows == exp_rows_mp && probe.s_prev_rows == -1);
@@ -490,7 +495,7 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, g
     assert_logits_match((std::string(label) + " state-save-restore-after-rollback").c_str(), c5_r, c5_f, tol);
 
     // Case 6: state_seq_keep_at inside a multi-token ubatch in replay mode (must not write OOB planes).
-    if (expect_replay_mode) {
+    if (expect_replay_mode || expect_log) {
         GGML_ASSERT(llama_state_seq_keep_at(ctx_replay, 0, 24)); // keep state after pos 23 (24th token)
         const auto c6_r = decode_one_seq(ctx_replay, 0, { 2, 4, 6, 8 }, 22);
         const auto c6_f = decode_one_seq(ctx_ref,    0, { 2, 4, 6, 8 }, 22);
@@ -522,12 +527,45 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, g
         GGML_ASSERT(llama_decode(ctx_ref,    b02) == 0);
         llama_batch_free(b02);
 
-        if (expect_replay_mode) {
+        if (expect_replay_mode || expect_log) {
             GGML_ASSERT(!llama_memory_seq_rm(mem_replay, 1, 3, -1));
         }
         const auto c7_r = decode_one_seq(ctx_replay, 1, { 33 }, 4);
         const auto c7_f = decode_one_seq(ctx_ref,    1, { 33 }, 4);
         assert_logits_match((std::string(label) + " displaced-idle-cell-swap").c_str(), c7_r, c7_f, tol);
+    }
+
+    // Case 8: rounds of a draft on two sequences together, each rolled back by another count, then a keep in a ubatch
+    // that starts from a rolled back state.
+    {
+        llama_memory_t mem_ref = llama_get_memory(ctx_ref);
+        llama_memory_clear(mem_replay, true);
+        llama_memory_clear(mem_ref, true);
+        decode_two_seqs_equal(ctx_replay, p0_init, 0, p1_init, 0);
+        decode_two_seqs_equal(ctx_ref,    p0_init, 0, p1_init, 0);
+        llama_pos pos[2] = { 4, 4 };
+        for (int round = 0; round < 20; ++round) {
+            const int n = 1 + (round * round * 5 + round * 3 + 4) % 7; // one token too: it runs the log and writes none
+            std::vector<llama_token> toks[2];
+            for (int s = 0; s < 2; ++s) {
+                for (int i = 0; i < n; ++i) { toks[s].push_back((7 * round + 11 * i + 3 * s) % 60 + 1); }
+            }
+            decode_two_seqs_equal(ctx_replay, toks[0], pos[0], toks[1], pos[1]);
+            for (int s = 0; s < 2; ++s) {
+                const int n_kept = 1 + (round * (s + 1) + s) % n;
+                if (n_kept < n) { GGML_ASSERT(llama_memory_seq_rm(mem_replay, s, pos[s] + n_kept, -1)); }
+                toks[s].resize(n_kept);
+                decode_one_seq(ctx_ref, s, toks[s], pos[s]);
+                pos[s] += n_kept;
+            }
+        }
+        const bool keep = expect_replay_mode || expect_log;
+        for (int s = 0; s < 2; ++s) {
+            if (keep) { GGML_ASSERT(llama_state_seq_keep_at(ctx_replay, s, pos[s] + 2)); }
+            const auto c8_r = decode_one_seq(ctx_replay, s, { 3, 9, 27, 51 }, pos[s]);
+            const auto c8_f = decode_one_seq(ctx_ref,    s, { 3, 9, 27, 51 }, pos[s]);
+            assert_logits_match((std::string(label) + " draft-rounds-seq" + std::to_string(s)).c_str(), c8_r, c8_f, tol);
+        }
     }
 
     llama_free(ctx_ref);
@@ -548,10 +586,16 @@ int main() {
     // Always verify CPU path remains on multi-plane fallback and passes all rollback cases.
     run_rollback_suite(model_path, /*ngl=*/0, /*pinned_dev=*/nullptr, /*expect_replay_mode=*/false, "cpu-fallback");
 
-    if (ggml_backend_dev_t replay_dev = find_replay_gpu_dev()) {
+    if (ggml_backend_dev_t replay_dev = find_dev_with(GGML_GDN_REPLAY_PROC)) {
         run_rollback_suite(model_path, /*ngl=*/99, replay_dev, /*expect_replay_mode=*/true, "gpu-replay");
     } else {
         std::printf("[gpu-replay] SKIP (no backend exposing %s)\n", GGML_GDN_REPLAY_PROC);
+    }
+
+    if (ggml_backend_dev_t log_dev = find_dev_with(GGML_GDN_LOG_PROC)) {
+        run_rollback_suite(model_path, /*ngl=*/99, log_dev, /*expect_replay_mode=*/false, "gpu-log", /*expect_log=*/true);
+    } else {
+        std::printf("[gpu-log] SKIP (no backend exposing %s)\n", GGML_GDN_LOG_PROC);
     }
 
     std::error_code ec;

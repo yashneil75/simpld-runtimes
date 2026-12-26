@@ -21,6 +21,9 @@
 #define GGML_GDN_REPLAY_MAX_SEQS   128
 #define GGML_GDN_REPLAY_MAX_TINY   16
 
+// Exposed (non-null) by the backends that run ggml_gated_delta_net_log
+#define GGML_GDN_LOG_PROC          "ggml_backend_gdn_log_v1"
+
 struct ggml_gdn_replay_params {
     int32_t               n_layers;
     int32_t               n_seqs_replay;

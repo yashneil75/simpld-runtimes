@@ -380,6 +380,14 @@ public:
     // each sequence's state is already in the cell the ubatch writes, so build_rs_in_place reads it there
     // (llama_memory_recurrent_context::states_in_place)
     bool in_place = false;
+
+    // GDN states of one row a cell and a log (llama_memory_recurrent::gdn_log), nullptr without
+    ggml_tensor * s_rows    = nullptr; // I32 [n_rs], as s_copy
+    ggml_tensor * s_pending = nullptr; // I32 [4, n_seqs], for ggml_gated_delta_net_log
+    bool s_in_place = false;           // as in_place, for these states
+
+    void set_input_log(const llama_memory_recurrent_context * mctx) const;
+    bool can_reuse_log(const llama_memory_recurrent_context * mctx, uint32_t n_seqs) const;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

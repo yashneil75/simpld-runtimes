@@ -51,6 +51,8 @@ The changes are not tied to one machine or model:
 - **Vulkan, GPUs with integer dot product and no matrix cores in use:** prompt batches in the `IQ2`, `IQ3` and `IQ4` formats are multiplied as packed bytes instead of being expanded to floats first.
 - **Vulkan, any GPU:** in mixture-of-experts layers, one pass sorts the tokens by expert, so each workgroup starts on its own rows instead of searching the whole batch for them.
 - **Vulkan, any GPU:** decode matrix-vector shaders for the `IQ`, `Q4_K`, `Q5_K` and `Q8_0` formats read weights in whole words, recurrent state is updated in place, and BF16 copies stay on the GPU instead of splitting the graph.
+- **Vulkan, any GPU:** the recurrent-state kernel (gated delta net) works on four columns at a time, so they share its reads of each token. On the laptop above, Qwen4 prefill gained about 7%.
+- **Vulkan, Qwen4 with speculative decoding:** each slot keeps one recurrent state and a short log of the draft's tokens, instead of a copy of the state for every token. A rejected draft is undone by skipping log entries. With 4 slots and drafts of 3 tokens, the state takes 307 MiB instead of 1010, and with the kernel above a draft round takes about 4% less time.
 - **Vulkan, integrated GPUs:** weights the CPU never reads are kept in memory the GPU reads without snooping the CPU caches.
 - **CPUs with WAITPKG (Intel, Alder Lake and later):** threads waiting for the next piece of work sleep lightly instead of spinning.
 - **CPU, any backend:** when a prompt sends several tokens to one expert, up to four are computed per pass over its weights. The results are bit for bit those of the one-row code.
